@@ -294,7 +294,7 @@ hp:                             # hyperparameters
   # patch_num: 2                # patches drawn per sample (num_patches = batch_size*patch_num)
   # max_patch_per_gpu: 300      # if smaller than num_patches, inference is split and gradients are accumulated in iterations
 perf:
-  fp_optimizations: amp-bf16    # fp32 | fp16 | amp-fp16 | amp-bf16
+  fp_optimizations: amp-bf16    # fp32 | fp16 | amp-fp16 | amp-bf16 (float16 modes not recommended, see below)
   dataloader_workers: 10
   songunet_checkpoint_level: 0  # >0 = gradient checkpointing (trades compute for memory)
   use_apex_gn: True # optimized group norm from Apex
@@ -307,6 +307,20 @@ io:
   checkpoint_dir: .             # relative to the Hydra run dir
   # regression_checkpoint_path: /path/to/regression/ckpt   # REQUIRED for the diffusion stage
 ```
+
+**float16 training (`fp16`, `amp-fp16`) is not recommended.** Use `amp-bf16` (all configs do) or
+`fp32`. Known issues:
+
+- `fp16` also processes the data in float16 (statistics, regridding, normalization, Box-Cox), so
+  inputs and targets reach the model already rounded; `tp` is hit hardest.
+- Neither mode uses loss scaling (`GradScaler`). Gradients in the backward pass are float16, so
+  small ones become 0 and large ones (sums over all grid points) can overflow, even though the
+  weights themselves stay float32.
+- Overflows are hidden: inf/NaN gradients are replaced before the update instead of the step being
+  skipped.
+- A model trained with `fp16` stores `use_fp16: true` in `model_args.json`, so generation runs it
+  in float16 even with `generation.perf.force_fp16: False`.
+- Neither mode has been tested beyond a few training steps.
 
 **`logging/`** — MLflow. Set `method: mlflow`, an `experiment_name`/`run_name`, and a `uri` for a
 remote tracking server (omit/`null` to log locally in the run dir). See

@@ -86,6 +86,14 @@ def main(cfg: DictConfig) -> None:
     fp16 = fp_optimizations == "fp16"
     enable_amp = fp_optimizations.startswith("amp")
     amp_dtype = torch.float16 if (fp_optimizations == "amp-fp16") else torch.bfloat16
+    if fp_optimizations in ("fp16", "amp-fp16"):
+        logger0.warning(
+            f"training.perf.fp_optimizations={fp_optimizations} is not recommended (use amp-bf16): no "
+            "loss scaling, so float16 gradients can underflow to 0 or overflow (overflows are hidden by "
+            "the gradient clean-up)"
+            + ("; the data is also processed in float16" if fp16 else "")
+            + ". See the README (Training)."
+        )
 
     # set the data type for model inputs based on optimization configuration
     input_dtype = torch.float32
