@@ -10,13 +10,43 @@ from hirad.utils.train_helpers import (
     calculate_patch_per_iter,
     check_model_health,
     compute_num_accumulation_rounds,
+    cuda_profiler,
+    cuda_profiler_start,
+    cuda_profiler_stop,
     handle_and_clip_gradients,
     init_mlflow,
     is_time_for_periodic_task,
+    profiler_emit_nvtx,
     set_patch_shape,
     set_seed,
     update_learning_rate,
 )
+
+
+############################################################################
+#                            profiler helpers                              #
+############################################################################
+
+
+class TestProfilerHelpersWithoutCuda:
+    """Without CUDA the profiler helpers are no-ops (train.py wraps its whole loop in them)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_cuda(self):
+        with patch("torch.cuda.is_available", return_value=False):
+            yield
+
+    def test_context_managers_are_usable(self):
+        with cuda_profiler():
+            with profiler_emit_nvtx():
+                pass
+
+    def test_start_stop_do_nothing(self):
+        with patch("torch.cuda.profiler.start") as start, patch("torch.cuda.profiler.stop") as stop:
+            cuda_profiler_start()
+            cuda_profiler_stop()
+        start.assert_not_called()
+        stop.assert_not_called()
 
 
 ############################################################################
