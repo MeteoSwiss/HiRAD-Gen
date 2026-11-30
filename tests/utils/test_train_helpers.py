@@ -1,3 +1,4 @@
+import random
 import warnings
 from unittest.mock import MagicMock, patch
 
@@ -108,13 +109,29 @@ class TestSetSeed:
         set_seed(42)
         a_np = np.random.rand(5)
         a_torch = torch.rand(5)
+        a_py = [random.random() for _ in range(5)]
 
         set_seed(42)
         b_np = np.random.rand(5)
         b_torch = torch.rand(5)
+        b_py = [random.random() for _ in range(5)]
 
         np.testing.assert_array_equal(a_np, b_np)
         torch.testing.assert_close(a_torch, b_torch)
+        assert a_py == b_py
+
+    def test_patch_positions_are_reproducible(self):
+        """Patch positions are drawn from Python's random, which set_seed must seed too."""
+        from hirad.utils.patching import RandomPatching2D
+
+        patching = RandomPatching2D(img_shape=(64, 64), patch_shape=(16, 16), patch_num=4)
+        set_seed(7)
+        patching.reset_patch_indices()
+        first = list(patching.patch_indices)
+        random.random()
+        set_seed(7)
+        patching.reset_patch_indices()
+        assert list(patching.patch_indices) == first
 
     def test_different_ranks_give_different_seeds(self):
         set_seed(0)

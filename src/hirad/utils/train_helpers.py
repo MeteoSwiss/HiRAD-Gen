@@ -15,6 +15,7 @@
 # limitations under the License.
 
 from contextlib import nullcontext
+import random
 
 import torch
 import numpy as np
@@ -100,8 +101,10 @@ def calculate_patch_per_iter(patch_num, max_patch_per_gpu, batch_size_per_gpu):
 
 def set_seed(rank):
     """
-    Set seeds for NumPy and PyTorch to ensure reproducibility in distributed settings
+    Set seeds for Python's random (patch positions are drawn from it), NumPy and PyTorch to
+    ensure reproducibility in distributed settings
     """
+    random.seed(rank % (1 << 31))
     np.random.seed(rank % (1 << 31))
     torch.manual_seed(np.random.randint(1 << 31))
 
