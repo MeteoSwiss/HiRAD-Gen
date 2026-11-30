@@ -221,6 +221,55 @@ class TestAnalysisChannelsAndNormalization:
         restored = ds.denormalize_output(ds.normalize_output(x.copy()))
         np.testing.assert_allclose(restored, x, rtol=1e-6, atol=1e-9)
 
+    @pytest.mark.parametrize("as_torch", [False, True])
+    def test_normalize_leaves_its_argument_unchanged(self, make_analysis_dataset, as_torch):
+        """The result is bitwise the one of the former implementation, which transformed the
+        argument in place and then normalized it; the argument itself now stays unchanged."""
+        ds, _ = make_analysis_dataset(
+            HOURS_DAY1, HOURS_DAY1, start_date="2020-01-01", end_date="2020-01-01T05:00",
+            transform_channels=["tp-box_cox_025"],
+            transform_input_means={"tp-box_cox_025": -3.8}, transform_input_stdevs={"tp-box_cox_025": 0.2},
+            transform_output_means={"tp-box_cox_025": -3.9}, transform_output_stdevs={"tp-box_cox_025": 0.19},
+        )
+        rng = np.random.default_rng(1)
+        if as_torch:
+            ds.stats_to_torch(torch.device("cpu"))
+        cases = [
+            (ds.normalize_input, ds.input_mean, ds.input_std, ds.input_transforms, len(INPUT_NAMES)),
+            (ds.normalize_output, ds.output_mean, ds.output_std, ds.output_transforms, 2),
+        ]
+        assert ds.input_transforms and ds.output_transforms
+        for normalize, mean, std, transforms, n_channels in cases:
+            x = np.abs(rng.standard_normal((2, n_channels, 20))).astype(np.float32)
+            if as_torch:
+                x = torch.from_numpy(x)
+            before = x.clone() if as_torch else x.copy()
+            expected = x.clone() if as_torch else x.copy()
+            for channel_idx, transform in transforms.items():
+                expected[:, channel_idx, ::] = transform(expected[:, channel_idx, ::])
+            index = (None, ..., None)
+            expected = (expected - mean[index]) / std[index]
+
+            result = normalize(x)
+
+            if as_torch:
+                assert torch.equal(x, before) and torch.equal(result, expected)
+            else:
+                np.testing.assert_array_equal(x, before)
+                np.testing.assert_array_equal(result, expected)
+
+    def test_denormalize_leaves_its_argument_unchanged(self, make_analysis_dataset):
+        ds, _ = make_analysis_dataset(
+            HOURS_DAY1, HOURS_DAY1, start_date="2020-01-01", end_date="2020-01-01T05:00",
+            transform_channels=["tp-box_cox_025"],
+            transform_input_means={"tp-box_cox_025": -3.8}, transform_input_stdevs={"tp-box_cox_025": 0.2},
+            transform_output_means={"tp-box_cox_025": -3.9}, transform_output_stdevs={"tp-box_cox_025": 0.19},
+        )
+        x = np.random.default_rng(2).standard_normal((2, 2, 20)).astype(np.float32)
+        before = x.copy()
+        ds.denormalize_output(x)
+        np.testing.assert_array_equal(x, before)
+
     def test_time_grids_encode_hour_and_month(self, make_analysis_dataset):
         ds, _ = make_analysis_dataset(HOURS_DAY1, HOURS_DAY1, start_date="2020-01-01", end_date="2020-01-01T05:00")
         grid = ds.make_time_grids(["20200101-0600", "20200701-0000"], torch.device("cpu"))

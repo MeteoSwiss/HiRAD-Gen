@@ -31,6 +31,42 @@ REAL_TO_ERA_CHANNEL_MAP_BY_FREQUENCY_HOURS = {
     6: REAL_TO_ERA_CHANNEL_MAP_6H,
 }
 
+
+def _per_channel(stat, x):
+    """Per-channel stats of shape (C,) shaped to broadcast over x of shape (B, C, ...)."""
+    return stat[(None,) + (...,) + (None,) * (x.ndim - 2)]
+
+
+def _cast_like(values, like):
+    """``values`` in the dtype of ``like``, as if stored into it."""
+    if isinstance(like, torch.Tensor):
+        return values.to(like.dtype)
+    return np.asarray(values, dtype=like.dtype)
+
+
+def _normalize(x, mean, std, transforms):
+    """(x - mean) / std per channel, transforming the channels in ``transforms`` first.
+
+    The transformed channels are computed from ``x`` into the result, so ``x`` is left unchanged;
+    the transformed values are cast to x's dtype as if stored into x, which keeps the result the
+    same as transforming x in place and then normalizing.
+    """
+    mean, std = _per_channel(mean, x), _per_channel(std, x)
+    y = (x - mean) / std
+    for channel_idx, transform in transforms.items():
+        transformed = _cast_like(transform(x[:, channel_idx, ::]), x)
+        y[:, channel_idx, ::] = (transformed - mean[:, channel_idx, ::]) / std[:, channel_idx, ::]
+    return y
+
+
+def _denormalize(x, mean, std, inverse_transforms):
+    """x * std + mean per channel, then the inverse transforms, into a new array."""
+    y = x * _per_channel(std, x) + _per_channel(mean, x)
+    for channel_idx, inverse_transform in inverse_transforms.items():
+        y[:, channel_idx, ::] = inverse_transform(y[:, channel_idx, ::])
+    return y
+
+
 class AnemoiDataset(DownscalingDataset):
     # Names accepted for the "input dataset" segment of `type` (e.g. "anemoi_era5_cosmo").
     # Overridden by subclasses backed by a different input source (e.g. AnemoiForecastDataset's "ifs").
@@ -524,54 +560,21 @@ class AnemoiDataset(DownscalingDataset):
         self.output_mean = self.output_mean.cpu().numpy() if isinstance(self.output_mean, torch.Tensor) else self.output_mean
         self.output_std = self.output_std.cpu().numpy() if isinstance(self.output_std, torch.Tensor) else self.output_std
     
-    def normalize_input(self, x: np.ndarray | torch.Tensor, mean: np.ndarray | torch.Tensor = None, std: np.ndarray | torch.Tensor = None) -> np.ndarray | torch.Tensor:
-        """Convert input from physical units to normalized data."""
-        if mean is None:
-            mean = self.input_mean
-        if std is None:
-            std = self.input_std
-        for channel_idx, transform in self.input_transforms.items():
-            x[:,channel_idx,::] = transform(x[:,channel_idx,::])
-        return (x - self.input_mean[(None,) + (...,) + (None,) * (x.ndim - 2)]) \
-                / self.input_std[(None,) + (...,) + (None,) * (x.ndim - 2)]
+    def normalize_input(self, x: np.ndarray | torch.Tensor) -> np.ndarray | torch.Tensor:
+        """Convert input from physical units to normalized data. ``x`` is left unchanged."""
+        return _normalize(x, self.input_mean, self.input_std, self.input_transforms)
 
+    def denormalize_input(self, x: np.ndarray | torch.Tensor) -> np.ndarray | torch.Tensor:
+        """Convert input from normalized data to physical units. ``x`` is left unchanged."""
+        return _denormalize(x, self.input_mean, self.input_std, self.input_inverse_transforms)
 
-    def denormalize_input(self, x: np.ndarray | torch.Tensor, mean: np.ndarray | torch.Tensor = None, std: np.ndarray | torch.Tensor = None) -> np.ndarray | torch.Tensor:
-        """Convert input from normalized data to physical units."""
-        if mean is None:
-            mean = self.input_mean
-        if std is None:
-            std = self.input_std
-        x = x * self.input_std[(None,) + (...,) + (None,) * (x.ndim - 2)] \
-                + self.input_mean[(None,) + (...,) + (None,) * (x.ndim - 2)]
-        for channel_idx, inverse_transform in self.input_inverse_transforms.items():
-            x[:,channel_idx,::] = inverse_transform(x[:,channel_idx,::])
-        return x
+    def normalize_output(self, x: np.ndarray | torch.Tensor) -> np.ndarray | torch.Tensor:
+        """Convert output from physical units to normalized data. ``x`` is left unchanged."""
+        return _normalize(x, self.output_mean, self.output_std, self.output_transforms)
 
-
-    def normalize_output(self, x: np.ndarray | torch.Tensor, mean: np.ndarray | torch.Tensor = None, std: np.ndarray | torch.Tensor = None) -> np.ndarray | torch.Tensor:
-        """Convert output from physical units to normalized data."""
-        if mean is None:
-            mean = self.output_mean
-        if std is None:
-            std = self.output_std
-        for channel_idx, transform in self.output_transforms.items():
-            x[:,channel_idx,::] = transform(x[:,channel_idx,::])
-        return (x - self.output_mean[(None,) + (...,) + (None,) * (x.ndim - 2)]) \
-                / self.output_std[(None,) + (...,) + (None,) * (x.ndim - 2)]
-
-
-    def denormalize_output(self, x: np.ndarray | torch.Tensor, mean: np.ndarray | torch.Tensor = None, std: np.ndarray | torch.Tensor = None) -> np.ndarray | torch.Tensor:
-        """Convert output from normalized data to physical units."""
-        if mean is None:
-            mean = self.output_mean
-        if std is None:
-            std = self.output_std
-        x = x * self.output_std[(None,) + (...,) + (None,) * (x.ndim - 2)] \
-                + self.output_mean[(None,) + (...,) + (None,) * (x.ndim - 2)]
-        for channel_idx, inverse_transform in self.output_inverse_transforms.items():
-            x[:,channel_idx,::] = inverse_transform(x[:,channel_idx,::])
-        return x
+    def denormalize_output(self, x: np.ndarray | torch.Tensor) -> np.ndarray | torch.Tensor:
+        """Convert output from normalized data to physical units. ``x`` is left unchanged."""
+        return _denormalize(x, self.output_mean, self.output_std, self.output_inverse_transforms)
 
     def box_cox_transform(self, channel_array: np.ndarray | torch.Tensor, lmbda: float) -> np.ndarray | torch.Tensor:
         """Apply Box-Cox transformation to the data."""
