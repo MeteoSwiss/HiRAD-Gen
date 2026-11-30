@@ -815,22 +815,21 @@ class TestUpdateLearningRate:
     # ------------------------------------------------------------------
     # No rampup  (lr_rampup == 0)
     # ------------------------------------------------------------------
-    def test_no_rampup_applies_decay_to_existing_lr(self):
-        """When lr_rampup=0 the base lr is NOT overwritten;
-        decay is applied to the optimizer's current lr."""
+    def test_no_rampup_decays_the_configured_lr(self):
+        """With lr_rampup=0 the rate comes from ``lr``, not from the optimizer's current value
+        (which a resume restores from the checkpoint)."""
         opt = self._make_optimizer(lr=0.04)
-        result = update_learning_rate(opt, lr=999,  # ignored for the set step
-                                      lr_rampup=0, lr_decay=0.5,
+        result = update_learning_rate(opt, lr=0.01, lr_rampup=0, lr_decay=0.5,
                                       lr_decay_rate=100, cur_nimg=100)
-        # g["lr"] stays 0.04 (rampup branch skipped), then *= 0.5^(100//100) = 0.5
-        assert result == pytest.approx(0.04 * 0.5)
+        assert result == pytest.approx(0.01 * 0.5)
+        assert opt.param_groups[0]["lr"] == pytest.approx(0.01 * 0.5)
 
-    def test_no_rampup_no_decay(self):
-        """lr_rampup=0, lr_decay=1.0 → LR unchanged."""
-        opt = self._make_optimizer(lr=0.03)
-        result = update_learning_rate(opt, lr=999, lr_rampup=0,
+    def test_no_rampup_no_decay_uses_the_configured_lr(self):
+        """lr_rampup=0, lr_decay=1.0: a resumed run whose config changed lr uses the new lr."""
+        opt = self._make_optimizer(lr=2e-4)  # restored from the checkpoint
+        result = update_learning_rate(opt, lr=1e-4, lr_rampup=0,
                                       lr_decay=1.0, lr_decay_rate=100, cur_nimg=500)
-        assert result == pytest.approx(0.03)
+        assert result == 1e-4
 
     # ------------------------------------------------------------------
     # No decay  (lr_decay == 1.0)
@@ -873,15 +872,11 @@ class TestUpdateLearningRate:
             assert got == pytest.approx(exp)
 
     def test_successive_calls_with_decay(self):
-        """LR should decrease in staircase fashion after rampup."""
+        """LR should decrease in staircase fashion; with lr_rampup=0 the decay must not compound
+        over successive calls (it used to multiply the previous step's value again)."""
         opt = self._make_optimizer(lr=0.1)
         lr, rampup, decay, rate = 0.01, 0, 0.9, 100
-        prev_lr = None
-        for step in [0, 50, 100, 150, 200]:
-            # reset optimizer lr before each call since no rampup means
-            # the function mutates the existing lr multiplicatively
-            for g in opt.param_groups:
-                g["lr"] = lr
+        for step in [0, 50, 100, 150, 200, 250]:
             cur = update_learning_rate(opt, lr=lr, lr_rampup=rampup,
                                        lr_decay=decay, lr_decay_rate=rate,
                                        cur_nimg=step)

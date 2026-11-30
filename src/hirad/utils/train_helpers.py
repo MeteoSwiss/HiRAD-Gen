@@ -138,16 +138,19 @@ def compute_num_accumulation_rounds(total_batch_size, batch_size_per_gpu, world_
 
 
 def update_learning_rate(optimizer, lr, lr_rampup, lr_decay, lr_decay_rate, cur_nimg):
-    """Apply learning rate rampup and decay schedule."""
-    current_lr = None
+    """Set every parameter group's learning rate for ``cur_nimg`` and return it.
+
+    The rate is computed from ``lr`` at every call: a linear ramp-up over ``lr_rampup`` images,
+    then a factor ``lr_decay`` every ``lr_decay_rate`` images after the ramp-up. It never builds
+    on the optimizer's current value (which a resume restores from the checkpoint).
+    """
+    current_lr = lr
+    if lr_rampup > 0:
+        current_lr = lr * min(cur_nimg / lr_rampup, 1)
+    if cur_nimg >= lr_rampup:
+        current_lr *= lr_decay ** ((cur_nimg - lr_rampup) // lr_decay_rate)
     for g in optimizer.param_groups:
-        if lr_rampup > 0:
-            g["lr"] = lr * min(cur_nimg / lr_rampup, 1)
-        if cur_nimg >= lr_rampup:
-            g["lr"] *= lr_decay ** (
-                (cur_nimg - lr_rampup) // lr_decay_rate
-            )
-        current_lr = g["lr"]
+        g["lr"] = current_lr
     return current_lr
 
 
