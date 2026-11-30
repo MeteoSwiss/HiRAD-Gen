@@ -24,6 +24,7 @@ from hirad.utils.inference_utils import (
 )
 from hirad.utils.function_utils import get_time_from_range
 from hirad.utils.checkpoint import load_inference_weights
+from hirad.utils.config_checks import check_generation_config, date_embedding_channels, network_input_channels
 from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
 
 from hirad.datasets import get_dataset_and_sampler_inference
@@ -121,6 +122,45 @@ def main(cfg: DictConfig) -> None:
     else:
         raise ValueError(f"Invalid inference mode {cfg.generation.inference_mode}")
 
+    # Parse the patch shape
+    if cfg.generation.patching:
+        patch_shape_x = cfg.generation.patch_shape_x
+        patch_shape_y = cfg.generation.patch_shape_y
+    else:
+        patch_shape_x, patch_shape_y = None, None
+    patch_shape = (patch_shape_y, patch_shape_x)
+    use_patching, img_shape, patch_shape = set_patch_shape(img_shape, patch_shape)
+
+    # The config and dataset must match how the checkpoints were trained; checked before any
+    # weights are loaded (a missing model_args.json is reported when its model is loaded).
+    checkpoints, expected_channels = {}, {}
+    n_date = date_embedding_channels(dataset_cfg.get("n_month_hour_channels") or 0)
+    for name, load, path_key in (("regression", load_net_reg, "reg_ckpt_path"),
+                                 ("diffusion", load_net_res, "res_ckpt_path")):
+        args_path = os.path.join(cfg.generation.io[path_key], "model_args.json") if load else None
+        if args_path is None or not os.path.isfile(args_path):
+            continue
+        with open(args_path, "r") as f:
+            checkpoints[name] = json.load(f)
+        diffusion = name == "diffusion"
+        expected_channels[name] = network_input_channels(
+            len(dataset.input_channels()), len(dataset.static_channels()), img_out_channels, n_date,
+            hr_mean=diffusion and bool(cfg.generation.hr_mean_conditioning),
+            prev_hr=diffusion and bool(cfg.generation.get("prev_hr_conditioning", False)),
+            patching=diffusion and use_patching,
+            n_grid=checkpoints[name].get("N_grid_channels", 4),  # 4: SongUNetPosEmbd's default
+            n_lead_time=(checkpoints[name].get("lead_time_channels") or 0)
+            if checkpoints[name].get("lead_time_mode", False) else 0,
+        )
+    for warning in check_generation_config(
+        cfg.generation,
+        provides_lead_time=getattr(dataset, "provides_lead_time", False),
+        provides_prev_target=getattr(dataset, "provides_prev_target", False),
+        checkpoints=checkpoints,
+        expected_input_channels=expected_channels,
+    ):
+        logger0.warning(warning)
+
     # GroupNorm implementation; None keeps the one recorded in each checkpoint's model_args.json.
     # Checkpoints load into either implementation (see match_group_norm_layout).
     gn_override = cfg.generation.perf.get("use_apex_gn", None)
@@ -214,16 +254,8 @@ def main(cfg: DictConfig) -> None:
         dist=dist,
         )
 
-    # Parse the patch shape
-    if cfg.generation.patching:
-        patch_shape_x = cfg.generation.patch_shape_x
-        patch_shape_y = cfg.generation.patch_shape_y
-    else:
-        patch_shape_x, patch_shape_y = None, None
-    patch_shape = (patch_shape_y, patch_shape_x)
-    use_patching, img_shape, patch_shape = set_patch_shape(img_shape, patch_shape)
     if use_patching:
-        generator.initialize_patching(img_shape=img_shape, 
+        generator.initialize_patching(img_shape=img_shape,
                                       patch_shape=patch_shape,
                                       boundary_pix=cfg.generation.boundary_pix,
                                       overlap_pix=cfg.generation.overlap_pix,

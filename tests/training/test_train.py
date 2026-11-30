@@ -56,6 +56,7 @@ _BASE_CFG = {
             "save_checkpoint_freq": 100000,
             "validation_freq": 100000,
             "validation_steps": 1,
+            "regression_checkpoint_path": "/fake/regression",  # required for diffusion models
         },
     },
     "model": {
@@ -409,10 +410,10 @@ class TestLossFunctionSelection:
     def test_diffusion_uses_residual_loss(self):
         cfg = _cfg(model={"name": "diffusion", "hr_mean_conditioning": True,
                           "model_args": {"N_grid_channels": 4}})
-        patches, *_ = _common_patches()
+        patches, _, _, _, mock_tm, _, _ = _common_patches()
         _run_main(cfg, patches)
         patches[f"{_MOD}.ResidualLoss"].assert_called_once_with(
-            regression_net=None, hr_mean_conditioning=True,
+            regression_net=mock_tm.load_regression_model.return_value, hr_mean_conditioning=True,
             prev_hr_conditioning=False, prev_hr_dropout_prob=0.0,
         )
 
@@ -668,10 +669,18 @@ class TestRegressionModelLoading:
 
     def test_no_regression_net_when_not_configured(self):
         """load_regression_model should NOT be called without regression_checkpoint_path."""
-        cfg = _cfg()
+        cfg = _cfg(model={"name": "regression"}, training={"io": {"regression_checkpoint_path": None}})
         patches, _, _, _, mock_tm, _, _ = _common_patches()
         _run_main(cfg, patches)
         mock_tm.load_regression_model.assert_not_called()
+
+    def test_diffusion_without_regression_checkpoint_stops_before_loading_data(self):
+        """The startup check (check_training_config) rejects it; it used to fail at the first step."""
+        cfg = _cfg(training={"io": {"regression_checkpoint_path": None}})
+        patches, _, _, _, _, _, _ = _common_patches()
+        with pytest.raises(ValueError, match="regression_checkpoint_path"):
+            _run_main(cfg, patches)
+        patches[f"{_MOD}.init_train_valid_datasets_from_config"].assert_not_called()
 
     def test_regression_net_passed_to_residual_loss(self):
         """When regression net is loaded, it should be passed to ResidualLoss."""

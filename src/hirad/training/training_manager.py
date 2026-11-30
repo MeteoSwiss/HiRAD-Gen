@@ -13,6 +13,7 @@ from hirad.datasets import DownscalingDataset
 from hirad.models import UNet, EDMPrecondSuperResolution
 from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
 from hirad.utils.checkpoint import load_inference_weights
+from hirad.utils.config_checks import network_input_channels
 
 VALIDATION_SEED = 0
 
@@ -205,19 +206,7 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
         n_static_channels = len(self.dataset.static_channels())
         n_output_channels = len(self.dataset.output_channels())
 
-        img_in_channels = n_input_channels + n_static_channels + self.n_month_hour_channels
-        if self.hr_mean_conditioning:
-            img_in_channels += n_output_channels
-        if self.prev_hr_conditioning and cfg_model_name != "regression":
-            # Previous-HR history conditioning (temporal correlation); diffusion stage only.
-            # Shaped like an extra output field, concatenated as the last block of y_lr.
-            img_in_channels += n_output_channels
-        if self.use_patching:
-            img_in_channels += n_input_channels + n_static_channels
-
         img_out_channels = n_output_channels
-
-        self.logger.info(f"Creating model {cfg_model_name} with {img_in_channels} input channels and {img_out_channels} output channels.")
 
         model_args = {  # default parameters for all networks
             "img_out_channels": img_out_channels,
@@ -235,13 +224,19 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
         if self.enable_amp:
             model_args["amp_mode"] = self.enable_amp
 
-        # Total conditioning channels: positional embedding, plus the lead-time embedding
-        # when lead_time_mode is on.
-        img_in_channels += model_args["N_grid_channels"]
-        if model_args.get("lead_time_mode", False):
-            if not model_args.get("lead_time_channels"):
-                raise ValueError("lead_time_channels must be set when lead_time_mode is True")
-            img_in_channels += model_args["lead_time_channels"]
+        if model_args.get("lead_time_mode", False) and not model_args.get("lead_time_channels"):
+            raise ValueError("lead_time_channels must be set when lead_time_mode is True")
+        # Previous-HR history conditioning (temporal correlation) is for the diffusion stage only;
+        # generate.py checks a checkpoint against the same count (check_generation_config).
+        img_in_channels = network_input_channels(
+            n_input_channels, n_static_channels, n_output_channels, self.n_month_hour_channels,
+            hr_mean=self.hr_mean_conditioning,
+            prev_hr=self.prev_hr_conditioning and cfg_model_name != "regression",
+            patching=self.use_patching,
+            n_grid=model_args["N_grid_channels"],
+            n_lead_time=model_args["lead_time_channels"] if model_args.get("lead_time_mode", False) else 0,
+        )
+        self.logger.info(f"Creating model {cfg_model_name} with {img_in_channels} input channels and {img_out_channels} output channels.")
 
         if cfg_model_name == "regression":
             model = UNet(img_in_channels=img_in_channels, **model_args)

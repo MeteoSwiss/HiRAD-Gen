@@ -17,6 +17,7 @@ import mlflow
 
 from hirad.distributed import DistributedManager
 from hirad.utils.console import PythonLogger, RankZeroLoggingWrapper
+from hirad.utils.config_checks import check_training_config, date_embedding_channels
 from hirad.utils.train_helpers import set_seed, configure_cuda_for_consistent_precision, \
                                         set_patch_shape, compute_num_accumulation_rounds, calculate_patch_per_iter, \
                                         is_time_for_periodic_task, handle_and_clip_gradients, \
@@ -66,6 +67,8 @@ def main(cfg: DictConfig) -> None:
 
     logger0.info(f"Config is: {cfg}")
     logger0.info(f"Saving the outputs in {os.getcwd()}")
+    for warning in check_training_config(cfg):
+        logger0.warning(warning)
 
     # create checkpoint directory if it doesn't exist
     checkpoint_dir = os.path.join(
@@ -94,7 +97,7 @@ def main(cfg: DictConfig) -> None:
     # dataset configuration
     dataset_cfg = OmegaConf.to_container(cfg.dataset)
     train_test_split = getattr(cfg.dataset, "validation", False)
-    n_month_hour_channels = 2*dataset_cfg.get("n_month_hour_channels", 0)
+    n_month_hour_channels = date_embedding_channels(dataset_cfg.get("n_month_hour_channels", 0))
     
     # validate and set batch size configuration
     if cfg.training.hp.batch_size_per_gpu == "auto" and \
@@ -241,7 +244,7 @@ def main(cfg: DictConfig) -> None:
 
     # Load the regression checkpoint if applicable #TODO test when training correction
     regression_net = None
-    if hasattr(cfg.training.io, "regression_checkpoint_path"):
+    if cfg.training.io.get("regression_checkpoint_path"):
         regression_net = training_manager.load_regression_model(to_absolute_path(cfg.training.io.regression_checkpoint_path))
 
 

@@ -8,6 +8,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 from hirad.datasets import AnemoiDataset, known_datasets
+from hirad.utils.config_checks import check_generation_config, check_training_config
 
 # The YAML configs are not installed as package data, so read them from the checkout.
 CONF_DIR = Path(__file__).resolve().parents[2] / "src" / "hirad" / "conf"
@@ -41,13 +42,19 @@ def config_problems(cfg) -> list[str]:
     if unknown:
         problems.append(f"dataset keys not accepted by {dataset_class.__name__}: {unknown}")
 
-    model = cfg.get("model")
-    if model is not None:
-        model_args = model.get("model_args") or {}
-        if model_args.get("lead_time_mode", False) and not dataset.get("provide_lead_time", False):
-            problems.append("model lead_time_mode=True but dataset provide_lead_time=False")
-        if model.get("prev_hr_conditioning", False) and not dataset.get("provide_prev_target", False):
-            problems.append("model prev_hr_conditioning=True but dataset provide_prev_target=False")
+    # The checks train.py / generate.py run at startup; a repo config should not even warn.
+    # (generate.py also checks against the checkpoints' model_args.json, which needs /capstor.)
+    try:
+        if cfg.get("training") is not None:
+            problems += [f"warning: {w}" for w in check_training_config(cfg)]
+        if cfg.get("generation") is not None:
+            problems += [f"warning: {w}" for w in check_generation_config(
+                cfg.generation,
+                provides_lead_time=dataset.get("provide_lead_time", False),
+                provides_prev_target=dataset.get("provide_prev_target", False),
+            )]
+    except ValueError as error:
+        problems.append(str(error))
     return problems
 
 
