@@ -449,6 +449,15 @@ class TestCheckpointing:
         _run_main(cfg, patches)
         assert patches[f"{_MOD}.load_checkpoint"].call_count >= 1
 
+    def test_failed_checkpoint_load_stops_training(self):
+        """A checkpoint that exists but fails to load must not silently restart from step 0."""
+        cfg = _cfg()
+        patches, *_ = _common_patches()
+        patches[f"{_MOD}.load_checkpoint"] = MagicMock(side_effect=RuntimeError("truncated checkpoint"))
+        with pytest.raises(RuntimeError, match="truncated checkpoint"):
+            _run_main(cfg, patches)
+        patches[f"{_MOD}.save_checkpoint"].assert_not_called()
+
     def test_save_checkpoint_called_at_end(self):
         """save_checkpoint should be called when training is done (done=True triggers periodic)."""
         cfg = _cfg(training={

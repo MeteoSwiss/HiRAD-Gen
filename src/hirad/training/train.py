@@ -306,15 +306,16 @@ def main(cfg: DictConfig) -> None:
     # Load optimizer checkpoint if it exists
     if dist.world_size > 1:
         torch.distributed.barrier()
-    try:
-        cur_nimg = load_checkpoint(
-            path=checkpoint_dir,
-            model=model,
-            optimizer=optimizer,
-            device=dist.device,
-        )
-    except:
-        cur_nimg = 0
+    # Returns 0 when there is nothing to resume (no checkpoint directory or files). A checkpoint
+    # that exists but fails to load (truncated, incompatible with the model) stops the run:
+    # starting from 0 instead would repeat on every resume (the broken checkpoint keeps the
+    # largest index) and could leave a half-loaded model.
+    cur_nimg = load_checkpoint(
+        path=checkpoint_dir,
+        model=model,
+        optimizer=optimizer,
+        device=dist.device,
+    )
 
     # Fine-tune warm start: when starting fresh (no local checkpoint to resume), optionally
     # initialise model weights from a pretrained checkpoint. Weights only (fresh optimizer,
