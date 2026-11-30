@@ -303,7 +303,7 @@ io:
   print_progress_freq: 1000
   save_checkpoint_freq: 100000  # checkpoint cadence, in processed samples
   validation_freq: 50000
-  validation_steps: 55          # steps for validation run, total_validated_samples = validation_steps * batch_size
+  validation_steps: 55          # batches per GPU per validation: validation_steps * total_batch_size samples, evenly spaced over the validation period, the same ones every time
   checkpoint_dir: .             # relative to the Hydra run dir
   # regression_checkpoint_path: /path/to/regression/ckpt   # REQUIRED for the diffusion stage
 ```

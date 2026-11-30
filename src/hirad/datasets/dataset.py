@@ -14,16 +14,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Iterable, Tuple, Union
+from typing import Iterable, List, Tuple, Union
 import copy
 import torch
 
+from hirad.utils.console import PythonLogger
 from hirad.utils.function_utils import InfiniteSampler
 from hirad.distributed import DistributedManager
 
 from .anemoi_dataset import ANEMOI_ERA5_COSMO, ANEMOI_ERA5_REAL
 from .anemoi_forecast_dataset import ANEMOI_IFS_REAL
 from .base import DownscalingDataset
+
+logger = PythonLogger(__name__)
 
 
 # this maps all known dataset types to the corresponding init function
@@ -41,11 +44,12 @@ def init_train_valid_datasets_from_config(
     seed: int = 0,
     train_test_split: bool = True,
     sampler_start_idx: int = 0,
+    validation_batches: int = 1,
 ) -> Tuple[
     DownscalingDataset,
     Iterable,
     Union[DownscalingDataset, None],
-    Union[Iterable, None],
+    Union[torch.utils.data.DataLoader, None],
 ]:
     """
     A wrapper function for managing the train-test split for the CWB dataset.
@@ -57,9 +61,10 @@ def init_train_valid_datasets_from_config(
     - seed (int): The random seed for dataset shuffling. Defaults to 0.
     - train_test_split (bool): A flag to determine whether to create a validation dataset. Defaults to True.
     - sampler_start_idx (int): The initial index of the sampler to use for resuming training. Defaults to 0.
+    - validation_batches (int): Number of validation batches per rank (see ``init_validation_loader``).
 
     Returns:
-    - Tuple[base.DownscalingDataset, Iterable, Optional[base.DownscalingDataset], Optional[Iterable]]: A tuple containing the training dataset and iterator, and optionally the validation dataset and iterator if train_test_split is True.
+    - Tuple[base.DownscalingDataset, Iterable, Optional[base.DownscalingDataset], Optional[DataLoader]]: A tuple containing the training dataset and iterator, and optionally the validation dataset and loader if train_test_split is True.
     """
 
     config = copy.deepcopy(dataset_cfg)
@@ -83,13 +88,59 @@ def init_train_valid_datasets_from_config(
         valid_dataset_cfg.pop('exclude_start_date', None)
         valid_dataset_cfg.pop('exclude_end_date', None)
 
-        (valid_dataset, valid_dataset_iter) = init_dataset_from_config(
-            valid_dataset_cfg, dataloader_cfg, batch_size=batch_size, seed=seed
+        valid_dataset = _build_dataset(valid_dataset_cfg)
+        valid_loader = init_validation_loader(
+            valid_dataset, dataloader_cfg, batch_size=batch_size, n_batches=validation_batches
         )
     else:
-        valid_dataset = valid_dataset_iter = None
+        valid_dataset = valid_loader = None
 
-    return dataset, dataset_iter, valid_dataset, valid_dataset_iter
+    return dataset, dataset_iter, valid_dataset, valid_loader
+
+
+def evenly_spaced_indices(n_total: int, n_samples: int) -> List[int]:
+    """``n_samples`` indices spread evenly over ``range(n_total)``, starting at 0. Indices repeat
+    when ``n_samples > n_total``."""
+    return [(i * n_total) // n_samples for i in range(n_samples)]
+
+
+def init_validation_loader(
+    dataset: DownscalingDataset,
+    dataloader_cfg: Union[dict, None] = None,
+    batch_size: int = 1,
+    n_batches: int = 1,
+) -> torch.utils.data.DataLoader:
+    """A loader over the same validation samples every time it is iterated.
+
+    The samples are ``n_batches * batch_size * world_size`` indices spread evenly over the
+    validation period. Rank r takes every world_size-th of them, starting at the r-th, so each
+    rank covers the whole period with ``n_batches`` batches.
+    """
+    dist = DistributedManager()
+    n_samples = n_batches * batch_size * dist.world_size
+    if n_samples > len(dataset):
+        logger.warning(
+            f"{n_samples} validation samples requested from {len(dataset)}: some are used twice"
+        )
+    indices = evenly_spaced_indices(len(dataset), n_samples)[dist.rank::dist.world_size]
+    dataloader_cfg = dict(dataloader_cfg or {})
+    return torch.utils.data.DataLoader(
+        dataset=dataset,
+        sampler=indices,
+        batch_size=batch_size,
+        persistent_workers=dataloader_cfg.get("num_workers", 0) > 0,
+        **dataloader_cfg,
+    )
+
+
+def _build_dataset(dataset_cfg: dict) -> DownscalingDataset:
+    dataset_cfg = copy.deepcopy(dataset_cfg)
+    dataset_type = dataset_cfg.get("type")
+    if dataset_type not in known_datasets:
+        raise ValueError(
+            f"Unknown dataset type {dataset_type!r}; set dataset.type to one of {sorted(known_datasets)}"
+        )
+    return known_datasets[dataset_type](**dataset_cfg)
 
 
 def init_dataset_from_config(
@@ -101,15 +152,7 @@ def init_dataset_from_config(
     pop_type: bool = True,
 ) -> Tuple[DownscalingDataset, Iterable]:
 
-    dataset_cfg = copy.deepcopy(dataset_cfg)
-    dataset_type = dataset_cfg.get("type")
-    if dataset_type not in known_datasets:
-        raise ValueError(
-            f"Unknown dataset type {dataset_type!r}; set dataset.type to one of {sorted(known_datasets)}"
-        )
-    dataset_init_func = known_datasets[dataset_type]
-
-    dataset_obj = dataset_init_func(**dataset_cfg)
+    dataset_obj = _build_dataset(dataset_cfg)
     if dataloader_cfg is None:
         dataloader_cfg = {}
 

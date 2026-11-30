@@ -126,7 +126,7 @@ def main(cfg: DictConfig) -> None:
         dataset,
         dataset_iterator,
         validation_dataset,
-        validation_dataset_iterator,
+        validation_loader,
     ) = init_train_valid_datasets_from_config(
         dataset_cfg,
         data_loader_kwargs,
@@ -134,6 +134,7 @@ def main(cfg: DictConfig) -> None:
         seed=0,
         train_test_split=train_test_split,
         sampler_start_idx=cur_nimg,
+        validation_batches=cfg.training.io.get("validation_steps", 1),
     )
     is_real_target = dataset_cfg.get("type").split("_")[-1] == "real"
     logger0.info(f"Training on dataset with size {len(dataset)}")
@@ -486,14 +487,14 @@ def main(cfg: DictConfig) -> None:
 
                 # Validation
                 with nvtx.annotate("validation", color="red"):
-                    if validation_dataset_iterator is not None and is_time_for_periodic_task(
+                    if validation_loader is not None and is_time_for_periodic_task(
                                                                         cur_nimg,
                                                                         cfg.training.io.validation_freq,
                                                                         done,
                                                                         cfg.training.hp.total_batch_size,
                                                                         dist.rank,
                                                                     ):
-                        training_manager.run_validation(cur_nimg, validation_dataset_iterator, model, loss_fn, 
+                        training_manager.run_validation(cur_nimg, validation_loader, model, loss_fn, 
                                                         cfg.training.io.get("validation_steps",1), static_channels,
                                                         batch_size_per_gpu, patching, patch_nums_iter, use_patch_grad_acc)
 

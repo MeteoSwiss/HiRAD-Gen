@@ -1,4 +1,6 @@
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+import random
 import torch
 import numpy as np
 import mlflow
@@ -11,6 +13,28 @@ from hirad.datasets import DownscalingDataset
 from hirad.models import UNet, EDMPrecondSuperResolution
 from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
 from hirad.utils.checkpoint import load_inference_weights
+
+VALIDATION_SEED = 0
+
+
+@contextmanager
+def isolated_rng(seed: int, device: torch.device):
+    """Seed the random generators a validation pass uses (torch CPU, torch CUDA on ``device``,
+    Python ``random``) with ``seed``, and restore their previous states on exit, so the pass
+    draws the same numbers every time and leaves training's random sequence unchanged."""
+    device = torch.device(device)
+    cuda_devices = [device] if device.type == "cuda" else []
+    python_state = random.getstate()
+    with torch.random.fork_rng(devices=cuda_devices):
+        torch.default_generator.manual_seed(seed)
+        for d in cuda_devices:
+            with torch.cuda.device(d):
+                torch.cuda.manual_seed(seed)
+        random.seed(seed)
+        try:
+            yield
+        finally:
+            random.setstate(python_state)
 
 
 class TrainingManagerBase(ABC):
@@ -279,14 +303,23 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
         return regression_net
 
 
-    def run_validation(self, cur_nimg, validation_dataset_iterator, model, loss_fn, validation_steps,
+    def run_validation(self, cur_nimg, validation_loader, model, loss_fn, validation_steps,
                     static_channels, batch_size_per_gpu, patching,
                     patch_nums_iter, use_patch_grad_acc):
-        """Run validation and return average validation loss."""
+        """Run validation and return average validation loss.
+
+        Every call evaluates the model in eval mode (no dropout) on the same samples (the first
+        ``validation_steps`` batches of ``validation_loader``) with the same random draws (noise
+        level, noise, history dropout, patch positions), so the validation loss changes only
+        when the model does. Training's random sequence is left unchanged.
+        """
         valid_loss_accum = 0
-        with torch.no_grad():
+        was_training = model.training
+        model.eval()
+        with torch.no_grad(), isolated_rng(VALIDATION_SEED + self.dist.rank, self.dist.device):
+            validation_iterator = iter(validation_loader)
             for _ in range(validation_steps):
-                img_clean_valid, img_lr_valid, date_embedding, lead_time_label, prev_hr, has_prev = self.load_and_preprocess_batch(validation_dataset_iterator)
+                img_clean_valid, img_lr_valid, date_embedding, lead_time_label, prev_hr, has_prev = self.load_and_preprocess_batch(validation_iterator)
 
                 loss_valid_kwargs = {
                     "net": model,
@@ -315,6 +348,7 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
                         loss_valid = loss_fn(**loss_valid_kwargs)
                     loss_valid = (loss_valid.sum() / batch_size_per_gpu / patch_num_per_iter).cpu().item()
                     valid_loss_accum += loss_valid / validation_steps / len(patch_nums_iter)
+        model.train(was_training)
 
         valid_loss_sum = torch.tensor([valid_loss_accum], device=self.dist.device)
         if self.dist.world_size > 1:

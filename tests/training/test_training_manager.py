@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import random
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import numpy as np
@@ -779,7 +780,7 @@ class TestRunValidation:
         it = self._make_validation_iterator(2)
         result = mgr.run_validation(
             cur_nimg=100,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=2,
@@ -798,7 +799,7 @@ class TestRunValidation:
         it = self._make_validation_iterator(n_steps)
         mgr.run_validation(
             cur_nimg=100,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=n_steps,
@@ -820,7 +821,7 @@ class TestRunValidation:
         patching = MagicMock()
         mgr.run_validation(
             cur_nimg=100,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=n_steps,
@@ -841,7 +842,7 @@ class TestRunValidation:
         patch_nums_iter = [3, 2]
         mgr.run_validation(
             cur_nimg=100,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=1,
@@ -862,7 +863,7 @@ class TestRunValidation:
         it = self._make_validation_iterator(1)
         mgr.run_validation(
             cur_nimg=200,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=1,
@@ -885,7 +886,7 @@ class TestRunValidation:
         it = self._make_validation_iterator(1)
         mgr.run_validation(
             cur_nimg=200,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=1,
@@ -905,7 +906,7 @@ class TestRunValidation:
         it = self._make_validation_iterator(1)
         mgr.run_validation(
             cur_nimg=200,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=1,
@@ -925,7 +926,7 @@ class TestRunValidation:
         it = self._make_validation_iterator(1)
         mgr.run_validation(
             cur_nimg=100,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=1,
@@ -945,7 +946,7 @@ class TestRunValidation:
         it = self._make_validation_iterator(1)
         result = mgr.run_validation(
             cur_nimg=100,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=1,
@@ -965,7 +966,7 @@ class TestRunValidation:
         patch_nums_iter = [3, 3]
         result = mgr.run_validation(
             cur_nimg=100,
-            validation_dataset_iterator=it,
+            validation_loader=it,
             model=MagicMock(),
             loss_fn=loss_fn,
             validation_steps=3,
@@ -977,3 +978,57 @@ class TestRunValidation:
         )
         # With 2 total patch iterations with 3 patches per iteration and a loss of 1.0 per iteration, the average should still be 1.0
         assert result == 1.0
+
+    @staticmethod
+    def _validate(mgr, loss_fn, model, batches):
+        return mgr.run_validation(
+            cur_nimg=100,
+            validation_loader=batches,
+            model=model,
+            loss_fn=loss_fn,
+            validation_steps=len(batches),
+            static_channels=None,
+            batch_size_per_gpu=B,
+            patching=None,
+            patch_nums_iter=[1],
+            use_patch_grad_acc=None,
+        )
+
+    @staticmethod
+    def _batches(n_steps):
+        return [[torch.randn(B, C_OUT, H * W), torch.randn(B, C_IN, H * W)] for _ in range(n_steps)]
+
+    def test_model_is_in_eval_mode_during_validation_only(self):
+        """Dropout must be off while the validation loss is computed, and back on for training."""
+        mgr = _make_manager_corrdiff()
+        model = nn.Dropout(0.5).train()
+        modes = []
+        loss_fn = MagicMock(side_effect=lambda **kw: modes.append(kw["net"].training) or torch.ones(B))
+        self._validate(mgr, loss_fn, model, self._batches(2))
+        assert modes == [False, False]
+        assert model.training
+
+    def test_same_draws_every_call_and_training_rng_untouched(self):
+        """The loss draws random numbers (the diffusion loss's noise level and noise, history
+        dropout, patch positions): every validation draws the same ones, and validation leaves
+        the training generators as they were."""
+        mgr = _make_manager_corrdiff()
+        loss_fn = MagicMock(side_effect=lambda **kw: torch.rand(B) + random.random())
+        batches = self._batches(3)
+        torch.manual_seed(123)
+        random.seed(123)
+        torch_state, python_state = torch.get_rng_state(), random.getstate()
+        first = self._validate(mgr, loss_fn, nn.Identity(), batches)
+        assert torch.equal(torch.get_rng_state(), torch_state)
+        assert random.getstate() == python_state
+        torch.rand(10), random.random()  # training draws in between
+        assert self._validate(mgr, loss_fn, nn.Identity(), batches) == first
+
+    def test_every_call_starts_at_the_first_batch(self):
+        mgr = _make_manager_corrdiff()
+        seen = []
+        loss_fn = MagicMock(side_effect=lambda **kw: seen.append(kw["img_lr"].sum().item()) or torch.ones(B))
+        batches = self._batches(3)
+        self._validate(mgr, loss_fn, nn.Identity(), batches)
+        self._validate(mgr, loss_fn, nn.Identity(), batches)
+        assert seen[:3] == seen[3:]
