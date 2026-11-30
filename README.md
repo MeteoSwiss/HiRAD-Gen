@@ -443,6 +443,11 @@ Notes:
 - **Temporal rollout.** With `prev_hr_conditioning` the generator can run an autoregressive
   rollout, feeding each step's output back as the previous-HR condition for the next
   (`rollout`, `history_source`). See the `generate_*_prevhr*` configs.
+- **fp16 inference is untested.** `generation.perf.force_fp16: True` runs the networks in
+  float16 (data handling stays float32). It was about 20% faster in one test, but its outputs
+  have not been evaluated: in spot checks with the same seeds they differed from float32 by up to
+  a few tenths of a K, m/s and mm (several times float32's own run-to-run differences). The
+  default is `False`.
 
 ## Evaluation & visualization
 

@@ -398,7 +398,9 @@ class GroupNorm(torch.nn.Module):
                 x = self.act_fn(x)
         else:
             # Use custom GroupNorm implementation that supports channels last
-            # memory layout for inference
+            # memory layout for inference. Computed in float32; outside AMP the result is
+            # returned in the input's dtype (float16 with use_fp16), as every other layer does.
+            input_dtype = x.dtype
             x = x.float()
             x = rearrange(x, "b (g c) h w -> b g c h w", g=self.num_groups)
 
@@ -414,6 +416,8 @@ class GroupNorm(torch.nn.Module):
 
             if self.fused_act:
                 x = self.act_fn(x)
+            if not self.amp_mode:
+                x = x.to(input_dtype)
         return x
     
     def get_activation_function(self):

@@ -67,8 +67,10 @@ def main(cfg: DictConfig) -> None:
     if dist.world_size > 1:
         torch.distributed.barrier()
 
-    # Set precision for inference
-    input_dtype = torch.float16 if cfg.generation.perf.get("force_fp16", False) else torch.float32
+    # Data handling (statistics, regridding, inputs, outputs) stays in float32; force_fp16 only makes
+    # the networks compute in float16 (they cast their inputs, see net.use_fp16 below). In float16,
+    # 2t would be normalized with its mean rounded to 0.25 K and tp (~1e-4 m) would lose most digits.
+    input_dtype = torch.float32
 
     # Parse the inference input times
     if cfg.generation.get("times_range", None) and cfg.generation.get("times", None):

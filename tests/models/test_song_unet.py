@@ -1251,6 +1251,64 @@ class TestSongUNetPosEmbdForwardLeadTime:
         assert out.shape == (B * P, OUT_CH, IMG_RES//2, IMG_RES//2)
 
 
+def _quadrant_index(P):
+    """global_index for P patches of the top-left quadrant: (P, 2, IMG_RES//2, IMG_RES//2)."""
+    half = IMG_RES // 2
+    idx_y = torch.arange(half).view(1, 1, half, 1).expand(P, 1, half, half)
+    idx_x = torch.arange(half).view(1, 1, 1, half).expand(P, 1, half, half)
+    return torch.cat([idx_y, idx_x], dim=1)
+
+
+class TestSongUNetPosEmbdLeadTimeWithoutGrid:
+    """lead_time_mode with N_grid_channels=0: the lead-time embedding alone is appended. It used to
+    be appended only together with the positional embedding, so the first conv got too few channels."""
+
+    LT_CH = 2
+
+    def _model(self, encoding):
+        return SongUNetPosEmbd(
+            img_resolution=IMG_RES, in_channels=IN_CH + self.LT_CH, out_channels=OUT_CH,
+            N_grid_channels=0, lead_time_mode=True, lead_time_channels=self.LT_CH,
+            lead_time_steps=5, lead_time_encoding=encoding, **PE_SMALL_CFG,
+        ).eval()
+
+    @pytest.mark.parametrize("encoding", ["learnable", "sinusoidal"])
+    def test_forward_uses_the_lead_time(self, encoding, noise_labels, class_labels):
+        model = self._model(encoding)
+        x = torch.randn(B, IN_CH, IMG_RES, IMG_RES)
+        out_0 = model(x, noise_labels, class_labels, lead_time_label=torch.zeros(B, dtype=torch.long))
+        out_3 = model(x, noise_labels, class_labels, lead_time_label=torch.full((B,), 3, dtype=torch.long))
+        assert out_0.shape == (B, OUT_CH, IMG_RES, IMG_RES)
+        assert not torch.equal(out_0, out_3)
+
+    @pytest.mark.parametrize("encoding", ["learnable", "sinusoidal"])
+    def test_patched_forward_uses_the_lead_time(self, encoding):
+        model = self._model(encoding)
+        P = 2
+        x = torch.randn(B * P, IN_CH, IMG_RES // 2, IMG_RES // 2)
+        noise_labels, class_labels = torch.randn(B * P), torch.zeros(B * P, 1)
+        kw = dict(global_index=_quadrant_index(P))
+        out_0 = model(x, noise_labels, class_labels, lead_time_label=torch.zeros(B, dtype=torch.long), **kw)
+        out_3 = model(x, noise_labels, class_labels, lead_time_label=torch.full((B,), 3, dtype=torch.long), **kw)
+        assert out_0.shape == (B * P, OUT_CH, IMG_RES // 2, IMG_RES // 2)
+        assert not torch.equal(out_0, out_3)
+
+    def test_embedding_is_the_lead_time_embedding_alone(self):
+        model = self._model("learnable")
+        label = torch.tensor([1, 4])
+        x = torch.randn(B, IN_CH, IMG_RES, IMG_RES)
+        assert torch.equal(model.positional_embedding_indexing(x, lead_time_label=label),
+                           model.lt_embd[label].reshape(B, self.LT_CH, IMG_RES, IMG_RES))
+        P = 2
+        patched = model.positional_embedding_indexing(
+            torch.randn(B * P, IN_CH, IMG_RES // 2, IMG_RES // 2), global_index=_quadrant_index(P),
+            lead_time_label=label)
+        half = IMG_RES // 2
+        for b in range(B):
+            for p in range(P):
+                assert torch.equal(patched[b * P + p], model.lt_embd[label[b]][:, :half, :half])
+
+
 class TestSongUNetPosEmbdForwardNoneGrid:
     """Test forward pass when N_grid_channels=0 (no positional embedding)."""
 
@@ -1392,10 +1450,27 @@ class TestPositionalEmbeddingIndexing:
             assert torch.allclose(result[i*P + 1], expected_combined[0, :, IMG_RES//2:, IMG_RES//2:])
 
     def test_dtype_conversion(self, small_pos_unet):
-        """Embedding dtype should match input dtype."""
+        """Embedding dtype should match input dtype; the module's own embedding is not modified."""
         x = torch.randn(B, IN_CH, IMG_RES, IMG_RES, dtype=torch.float64)
         result = small_pos_unet.positional_embedding_indexing(x)
         assert result.dtype == torch.float64
+        assert small_pos_unet.pos_embd.dtype == torch.float32
+
+    @pytest.mark.parametrize("patched", [False, True])
+    def test_learnable_grid_with_float16_input(self, patched):
+        """generation.perf.force_fp16: the network runs in float16 while its learnable embedding
+        (an nn.Parameter) stays float32. It used to be reassigned to a float16 tensor, which
+        raises for a parameter."""
+        model = SongUNetPosEmbd(img_resolution=IMG_RES, in_channels=PE_IN_CH, out_channels=OUT_CH,
+                                N_grid_channels=N_GRID, gridtype="learnable", **PE_SMALL_CFG)
+        global_index = _quadrant_index(2) if patched else None
+        x = torch.randn(B * 2 if patched else B, IN_CH, IMG_RES // 2 if patched else IMG_RES,
+                        IMG_RES // 2 if patched else IMG_RES, dtype=torch.float16)
+        result = model.positional_embedding_indexing(x, global_index=global_index)
+        assert result.dtype == torch.float16
+        assert isinstance(model.pos_embd, torch.nn.Parameter) and model.pos_embd.dtype == torch.float32
+        expected = model.positional_embedding_indexing(x.float(), global_index=global_index).half()
+        assert torch.equal(result, expected)
 
 
 ############################################################################

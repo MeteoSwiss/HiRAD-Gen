@@ -734,11 +734,8 @@ class SongUNetPosEmbd(SongUNet):
                     "Please use global_index to select positional embeddings when lead_time_mode is True."
                 )
 
-            if self.pos_embd is not None and x.dtype != self.pos_embd.dtype:
-                self.pos_embd = self.pos_embd.to(x.dtype)
-
-            # Append positional embedding to input conditioning
-            if self.pos_embd is not None:
+            # Append the positional and/or lead-time embeddings to the input conditioning
+            if self.pos_embd is not None or self.lead_time_mode:
                 # Select positional embeddings with a selector function
                 if embedding_selector is not None:
                     selected_pos_embd = self.positional_embedding_selector(
@@ -807,16 +804,14 @@ class SongUNetPosEmbd(SongUNet):
             For generating deterministic grid-based patch indices.
             See these methods for possible ways to generate the global_index parameter.
         """
-        # If no global indices are provided, select all embeddings and expand
-        # to match the batch size of the input
-        if x.dtype != self.pos_embd.dtype:
-            self.pos_embd = self.pos_embd.to(x.dtype)
-
+        # Channel order: [positional embedding (if N_grid_channels > 0), lead-time embedding (if
+        # lead_time_mode)], each cast to x's dtype (the module's own tensors are never modified).
+        parts = []
         if global_index is None:
+            # No global indices: the embeddings of the full grid, expanded to the batch size
+            if self.pos_embd is not None:
+                parts.append(self.pos_embd.to(x.dtype)[None].expand((x.shape[0], -1, -1, -1)))
             if self.lead_time_mode:
-                parts = []
-                if self.pos_embd is not None:
-                    parts.append(self.pos_embd[None].expand((x.shape[0], -1, -1, -1)))
                 lt = self.lt_embd[lead_time_label.int()]
                 if self.lead_time_encoding == "learnable":
                     # (B, C, H, W) learned per-pixel field
@@ -830,11 +825,6 @@ class SongUNetPosEmbd(SongUNet):
                         x.shape[0], self.lead_time_channels, self.img_shape_y, self.img_shape_x
                     )
                 parts.append(lt.to(x.dtype))
-                selected_pos_embd = torch.cat(parts, dim=1)
-            else:
-                selected_pos_embd = self.pos_embd[None].expand(
-                    (x.shape[0], -1, -1, -1)
-                )  # (B, N_pe, H, W)
 
         else:
             P = global_index.shape[0]
@@ -845,23 +835,17 @@ class SongUNetPosEmbd(SongUNet):
             global_index = torch.reshape(
                 torch.permute(global_index, (1, 0, 2, 3)), (2, -1)
             )  # (P, 2, X, Y) to (2, P*X*Y)
-            selected_pos_embd = self.pos_embd[
-                :, global_index[0], global_index[1]
-            ]  # (N_pe, P*X*Y)
-            selected_pos_embd = torch.permute(
-                torch.reshape(selected_pos_embd, (self.pos_embd.shape[0], P, H, W)),
-                (1, 0, 2, 3),
-            )  # (P, N_pe, X, Y)
+            if self.pos_embd is not None:
+                selected_pos_embd = self.pos_embd[
+                    :, global_index[0], global_index[1]
+                ].to(x.dtype)  # (N_pe, P*X*Y)
+                selected_pos_embd = torch.permute(
+                    torch.reshape(selected_pos_embd, (self.pos_embd.shape[0], P, H, W)),
+                    (1, 0, 2, 3),
+                )  # (P, N_pe, X, Y)
+                parts.append(selected_pos_embd.repeat(B, 1, 1, 1))  # (B*P, N_pe, X, Y)
 
-            selected_pos_embd = selected_pos_embd.repeat(
-                B, 1, 1, 1
-            )  # (B*P, N_pe, X, Y)
-
-            # Append positional and lead time embeddings to input conditioning
             if self.lead_time_mode:
-                embeds = []
-                if self.pos_embd is not None:
-                    embeds.append(selected_pos_embd)  # reuse code below
                 lt = self.lt_embd[lead_time_label.int()]
                 if self.lead_time_encoding == "learnable":
                     # (B, C, Hf, Wf) -> select patch indices -> (B*P, C, H, W)
@@ -880,16 +864,13 @@ class SongUNetPosEmbd(SongUNet):
                     )  # (B*P, N_lt, H, W)
                 else:
                     # sinusoidal: (B, C) constant in space; repeat per patch (patch order
-                    # is b-major: index b*P + p, matching selected_pos_embd.repeat(B,...))
+                    # is b-major: index b*P + p, matching the positional embedding's repeat(B,...))
                     selected_lt_pos_embd = lt.repeat_interleave(P, dim=0)[
                         :, :, None, None
                     ].expand(B * P, self.lead_time_channels, H, W)
-                embeds.append(selected_lt_pos_embd.to(x.dtype))
+                parts.append(selected_lt_pos_embd.to(x.dtype))
 
-                if len(embeds) > 0:
-                    selected_pos_embd = torch.cat(embeds, dim=1)
-
-        return selected_pos_embd
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
     
     def positional_embedding_selector(
         self,
@@ -941,10 +922,7 @@ class SongUNetPosEmbd(SongUNet):
         :meth:`physicsnemo.utils.patching.BasePatching2D.apply`
             For the base patching method typically used in embedding_selector.
         """
-        if x.dtype != self.pos_embd.dtype:
-            self.pos_embd = self.pos_embd.to(x.dtype)
-
-        return embedding_selector(self.pos_embd)  # (B, N_pe, H, W)
+        return embedding_selector(self.pos_embd.to(x.dtype))  # (B, N_pe, H, W)
 
     def _get_positional_embedding(self):
         if self.N_grid_channels == 0:

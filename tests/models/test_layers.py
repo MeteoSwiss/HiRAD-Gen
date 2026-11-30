@@ -463,6 +463,20 @@ class TestGroupNormForward:
         assert (out_plain < 0).any(), "Plain output should have negatives for meaningful test"
         assert (out_fused >= 0).all()
 
+    def test_eval_mode_returns_float16_for_float16_input(self, random_input_2d):
+        """Inference with use_fp16: the eval path computes in float32 and must return float16, or
+        every later layer would run in float32 (the network output then fails its dtype check)."""
+        gn = GroupNorm(num_channels=IN_CH, amp_mode=False).eval()
+        x = random_input_2d.half()
+        out = gn(x)
+        assert out.dtype == torch.float16
+        torch.testing.assert_close(out, gn(x.float()).half())
+
+    def test_eval_mode_under_amp_keeps_float32(self, random_input_2d):
+        """With amp_mode the eval path keeps returning float32, as before (autocast handles dtypes)."""
+        gn = GroupNorm(num_channels=IN_CH, amp_mode=True).eval()
+        assert gn(random_input_2d.bfloat16()).dtype == torch.float32
+
     def test_eval_mode_matches_training_mode(self, random_input_2d):
         """Eval and training modes should produce close results."""
         gn = GroupNorm(num_channels=IN_CH)
