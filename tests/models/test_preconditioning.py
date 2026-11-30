@@ -471,6 +471,7 @@ class TestEDMForwardForceFp32:
 class TestEDMForwardAutocastEnabled:
     """Test that dtype validation is skipped when autocast is enabled."""
 
+    @pytest.mark.cuda
     @patch("hirad.models.preconditioning.network_module")
     def test_no_dtype_check_when_autocast_enabled(self, mock_module, img_x, img_lr, sigma):
         mock_model = MagicMock(spec=nn.Module)

@@ -402,6 +402,7 @@ class TestGroupNormForward:
         out = gn(random_input_2d)
         assert out.shape == random_input_2d.shape
 
+    @pytest.mark.cuda
     def test_apex_gn_forward(self, random_input_2d):
         """Test forward pass when using Apex GroupNorm."""
         from hirad.models.layers import _is_apex_available
