@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import glob
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, NewType, Optional, Union, Tuple
@@ -162,6 +163,56 @@ def _get_checkpoint_filename(
     return checkpoint_filename
 
 
+def _checkpoint_index(file_name: str) -> int:
+    """The index N of a checkpoint file named <base_name>.0.N.pt."""
+    return int(Path(file_name).name.split(".")[-2])
+
+
+def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Strip torch.compile and DDP wrappers, which do not change the state dict's content."""
+    if isinstance(model, torch._dynamo.eval_frame.OptimizedModule):
+        model = model._orig_mod
+    if hasattr(model, "module"):
+        model = model.module
+    if isinstance(model, torch._dynamo.eval_frame.OptimizedModule):
+        model = model._orig_mod
+    return model
+
+
+def _newest_model_file(path: str, name: str) -> str:
+    """The model file of the newest complete save in ``path``.
+
+    That is <name>.0.N.pt for the N of the newest training-state file checkpoint.0.N.pt (only
+    its name is read), or the newest <name>.0.*.pt when ``path`` has no training-state file.
+    The returned file may not exist when ``path`` has neither.
+
+    Raises FileNotFoundError when checkpoint.0.N.pt exists but <name>.0.N.pt does not.
+    """
+    checkpoint_filename = _get_checkpoint_filename(path)
+    if not Path(checkpoint_filename).is_file():
+        return _get_checkpoint_filename(path, name)
+    file_name = _get_checkpoint_filename(path, name, index=_checkpoint_index(checkpoint_filename))
+    if not Path(file_name).is_file():
+        raise FileNotFoundError(
+            f"Training-state file {checkpoint_filename} has no matching model file {file_name}"
+        )
+    return file_name
+
+
+def _save_atomic(obj: Any, file_name: str) -> None:
+    """torch.save ``obj`` to ``file_name`` so that the file is either complete or absent.
+
+    The data goes to <file_name>.tmp, is flushed to disk, and is then renamed. A save cut short
+    (job killed, node failure) leaves only the .tmp file, which the loaders never match.
+    """
+    tmp_name = file_name + ".tmp"
+    with open(tmp_name, "wb") as f:
+        torch.save(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_name, file_name)
+
+
 def save_checkpoint(
     path: str,
     model: Union[torch.nn.Module, None] = None,
@@ -173,9 +224,10 @@ def save_checkpoint(
 ) -> None:
     """Training checkpoint saving utility
 
-    This will save a training checkpoint in the provided path following the file naming
-    convention "checkpoint.{model parallel id}.{epoch/index}.pt". The load checkpoint
-    method can then be used to read this file.
+    Writes the model file <ModelClass>.0.N.pt, then the training-state file checkpoint.0.N.pt,
+    with N = ``epoch``. Each file is written atomically. The training-state file is written last
+    and marks the save as complete: the loaders only use a model file whose training-state file
+    exists (see ``load_checkpoint``).
 
     Parameters
     ----------
@@ -205,27 +257,14 @@ def save_checkpoint(
 
     # == Saving model checkpoint ==
     if model is not None:
-        # Strip out optimization wrapper if exists before stripping DDP
-        if isinstance(model, torch._dynamo.eval_frame.OptimizedModule):
-            model = model._orig_mod
-
-        if hasattr(model, "module"):
-            # Strip out DDP layer
-            model = model.module
-
-        # Strip out optimization wrapper if exists after stripping DDP
-        if isinstance(model, torch._dynamo.eval_frame.OptimizedModule):
-            model = model._orig_mod
-        
-        # Base name of model is meta.name unless pytorch model
+        model = _unwrap_model(model)
         name = model.__class__.__name__
         # Get full file path / name
         file_name = _get_checkpoint_filename(
             path, name, index=epoch, saving=True, model_type="pt"
         )
 
-        # Save state dictionary
-        torch.save(model.state_dict(), file_name)
+        _save_atomic(model.state_dict(), file_name)
         checkpoint_logging.success(f"Saved model state dictionary: {file_name}")
 
     # == Saving training checkpoint ==
@@ -251,12 +290,8 @@ def save_checkpoint(
     if metadata:
         checkpoint_dict["metadata"] = metadata
 
-    # Save checkpoint to memory
     if bool(checkpoint_dict):
-        torch.save(
-            checkpoint_dict,
-            output_filename,
-        )
+        _save_atomic(checkpoint_dict, output_filename)
         checkpoint_logging.success(f"Saved training checkpoint: {output_filename}")
 
 
@@ -279,12 +314,8 @@ def load_model_weights_partial(
     lead-time embeddings), the grown first conv is adapted by inserting the zero-init block at that
     offset and shifting the pretrained trailing channels past it, so they stay aligned.
     """
-    if hasattr(model, "module"):
-        model = model.module
-    if isinstance(model, torch._dynamo.eval_frame.OptimizedModule):
-        model = model._orig_mod
-    name = model.__class__.__name__
-    file_name = _get_checkpoint_filename(path, name)
+    model = _unwrap_model(model)
+    file_name = _newest_model_file(path, model.__class__.__name__)
     if not Path(file_name).exists():
         raise FileNotFoundError(f"No pretrained weights found at {file_name}")
 
@@ -349,10 +380,15 @@ def load_checkpoint(
     metadata_dict: Optional[Dict[str, Any]] = {},
     device: Union[str, torch.device] = "cpu",
 ) -> int:
-    """Checkpoint loading utility
+    """Resume training from the newest complete save in ``path``.
 
-    This loader is designed to be used with the save checkpoint utility. Given a path, this method will try to find a checkpoint and load state
-    dictionaries into the provided training objects.
+    N is ``epoch`` if given, else the index of the newest training-state file checkpoint.0.N.pt.
+    ``model`` is loaded from the model file <ModelClass>.0.N.pt of that same N, then the
+    optimizer etc. from checkpoint.0.N.pt. Without a training-state file nothing is loaded and
+    0 is returned: model files on their own are ignored (for weights only, see
+    ``load_inference_weights`` and ``load_model_weights_partial``).
+
+    Raises FileNotFoundError when checkpoint.0.N.pt exists but <ModelClass>.0.N.pt does not.
 
     Parameters
     ----------
@@ -387,42 +423,33 @@ def load_checkpoint(
         return 0
 
     if model is not None:
-        # == Loading model checkpoint ==
-        if hasattr(model, "module"):
-            # Strip out DDP layer
-            model = model.module
-        # Strip out optimization wrapper if exists
-        if isinstance(model, torch._dynamo.eval_frame.OptimizedModule):
-            model = model._orig_mod
-            checkpoint_logging.warning(
-                f"Model {model.__class__.__name__} is already compiled, consider loading first and then compiling."
-            )
+        model = _unwrap_model(model)
         name = model.__class__.__name__
-        # Get full file path / name
-        file_name = _get_checkpoint_filename(
-            path, name, index=epoch,
-        )
-        if not Path(file_name).exists():
-            checkpoint_logging.warning(
-                f"Could not find valid model file {file_name}, skipping load"
-            )
-        else:
-            # Load state dictionary
-            model.load_state_dict(
-                match_group_norm_layout(torch.load(file_name, map_location=device), model)
-            )
 
-            checkpoint_logging.success(
-                f"Loaded model state dictionary {file_name} to device {device}"
-            )
-
-    # == Loading training checkpoint ==
     checkpoint_filename = _get_checkpoint_filename(path, index=epoch, model_type="pt")
     if not Path(checkpoint_filename).is_file():
         checkpoint_logging.warning(
             f"Could not find valid checkpoint file {checkpoint_filename} skipping load"
         )
+        if model is not None and Path(_get_checkpoint_filename(path, name)).is_file():
+            checkpoint_logging.warning(
+                f"Ignoring the model files {name}.0.*.pt in {path}: without a training-state "
+                f"file there is nothing to resume, so training starts at 0"
+            )
         return 0
+
+    if model is not None:
+        file_name = _get_checkpoint_filename(path, name, index=_checkpoint_index(checkpoint_filename))
+        if not Path(file_name).is_file():
+            raise FileNotFoundError(
+                f"Training-state file {checkpoint_filename} has no matching model file {file_name}"
+            )
+        model.load_state_dict(
+            match_group_norm_layout(torch.load(file_name, map_location=device), model)
+        )
+        checkpoint_logging.success(
+            f"Loaded model state dictionary {file_name} to device {device}"
+        )
 
     checkpoint_dict = torch.load(checkpoint_filename, map_location=device)
     checkpoint_logging.success(
@@ -454,3 +481,27 @@ def load_checkpoint(
         metadata_dict[key] = value
 
     return epoch
+
+
+def load_inference_weights(
+    path: str,
+    model: torch.nn.Module,
+    device: Union[str, torch.device] = "cpu",
+) -> None:
+    """Load trained weights into ``model`` for inference (generation, or the frozen regression
+    model of diffusion training).
+
+    Loads the model file of the newest complete save (see ``_newest_model_file``); the
+    training-state file is not loaded.
+
+    Raises FileNotFoundError when ``path`` has no model file: running with the initial random
+    weights instead would produce plausible-looking but meaningless output.
+    """
+    model = _unwrap_model(model)
+    file_name = _newest_model_file(path, model.__class__.__name__)
+    if not Path(file_name).is_file():
+        raise FileNotFoundError(f"No model file {model.__class__.__name__}.0.*.pt in {path}")
+    model.load_state_dict(
+        match_group_norm_layout(torch.load(file_name, map_location=device), model)
+    )
+    checkpoint_logging.success(f"Loaded model state dictionary {file_name} to device {device}")

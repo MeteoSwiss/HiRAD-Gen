@@ -23,7 +23,7 @@ from hirad.utils.inference_utils import (
     validate_tp_not_pre_accumulated,
 )
 from hirad.utils.function_utils import get_time_from_range
-from hirad.utils.checkpoint import load_checkpoint
+from hirad.utils.checkpoint import load_inference_weights
 from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
 
 from hirad.datasets import get_dataset_and_sampler_inference
@@ -142,7 +142,7 @@ def main(cfg: DictConfig) -> None:
 
         net_res = EDMPrecondSuperResolution(**diffusion_model_args)
 
-        _ = load_checkpoint(
+        load_inference_weights(
             path=res_ckpt_path,
             model=net_res,
             device=dist.device
@@ -176,7 +176,7 @@ def main(cfg: DictConfig) -> None:
 
         net_reg = UNet(**regression_model_args)
 
-        _ = load_checkpoint(
+        load_inference_weights(
             path=reg_ckpt_path,
             model=net_reg,
             device=dist.device

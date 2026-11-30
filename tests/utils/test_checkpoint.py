@@ -7,6 +7,7 @@ import torch
 from hirad.utils.checkpoint import (
     _get_checkpoint_filename,
     load_checkpoint,
+    load_inference_weights,
     load_model_weights_partial,
     match_group_norm_layout,
     save_checkpoint,
@@ -202,7 +203,8 @@ class TestLoadCheckpointModel:
         model = _SimpleModel()
         # Freeze initial weights for comparison
         original_weight = model.linear.weight.data.clone()
-        save_checkpoint(str(tmp_path), model=model, epoch=0)
+        opt = torch.optim.SGD(model.parameters(), lr=0.01)
+        save_checkpoint(str(tmp_path), model=model, optimizer=opt, epoch=0)
 
         # Mutate weights so we can confirm they get restored
         with torch.no_grad():
@@ -307,6 +309,118 @@ class TestSaveLoadRoundTrip:
 
 
 ############################################################################
+#          Interrupted saves: which files the loaders pick                  #
+############################################################################
+
+
+def _complete_save(path, step, fill):
+    """A complete save at ``step`` (model file, then training-state file) of weights all ``fill``."""
+    model = _SimpleModel()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.fill_(fill)
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    save_checkpoint(str(path), model=model, optimizer=opt, epoch=step)
+
+
+def _model_file_only(path, step, fill):
+    """The model file of a save killed before its training-state file was written."""
+    model = _SimpleModel()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.fill_(fill)
+    torch.save(model.state_dict(), Path(path).resolve() / f"_SimpleModel.0.{step}.pt")
+
+
+def _weight(model):
+    return float(model.linear.weight[0, 0])
+
+
+class TestInterruptedSaves:
+    """A complete save at step 2 (weights 1.0), then a save at step 4 (weights 2.0) killed."""
+
+    def test_complete_save_leaves_only_the_two_final_files(self, tmp_path):
+        _complete_save(tmp_path, 2, 1.0)
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["_SimpleModel.0.2.pt", "checkpoint.0.2.pt"]
+
+    @pytest.mark.parametrize("killed_while_writing", ["model file", "training-state file"])
+    def test_save_cut_short_resumes_from_the_previous_save(self, tmp_path, monkeypatch, killed_while_writing):
+        _complete_save(tmp_path, 2, 1.0)
+        real_save, calls = torch.save, []
+
+        def save(obj, f):
+            calls.append(f)
+            if len(calls) == (1 if killed_while_writing == "model file" else 2):
+                f.write(b"partial")
+                raise RuntimeError("job killed")
+            real_save(obj, f)
+
+        monkeypatch.setattr(torch, "save", save)
+        with pytest.raises(RuntimeError, match="job killed"):
+            _complete_save(tmp_path, 4, 2.0)
+        monkeypatch.undo()
+        assert not (tmp_path.resolve() / "checkpoint.0.4.pt").exists()
+        assert (tmp_path.resolve() / "_SimpleModel.0.4.pt").exists() == (killed_while_writing != "model file")
+
+        model = _SimpleModel()
+        assert load_checkpoint(str(tmp_path), model=model) == 2
+        assert _weight(model) == 1.0
+
+    def test_model_file_without_its_training_state_file_is_not_loaded(self, tmp_path):
+        _complete_save(tmp_path, 2, 1.0)
+        _model_file_only(tmp_path, 4, 2.0)
+        model, opt_model = _SimpleModel(), _SimpleModel()
+        opt = torch.optim.SGD(opt_model.parameters(), lr=0.01)
+        assert load_checkpoint(str(tmp_path), model=model, optimizer=opt) == 2
+        assert _weight(model) == 1.0
+        for loader in (load_inference_weights, load_model_weights_partial):
+            model = _SimpleModel()
+            loader(str(tmp_path), model)
+            assert _weight(model) == 1.0
+
+    def test_no_training_state_file_training_starts_at_zero(self, tmp_path):
+        """The first save of a run killed before its training-state file: training ignores the
+        model file, inference still loads it."""
+        _model_file_only(tmp_path, 4, 2.0)
+        model = _SimpleModel()
+        initial = _weight(model)
+        assert load_checkpoint(str(tmp_path), model=model) == 0
+        assert _weight(model) == initial
+        for loader in (load_inference_weights, load_model_weights_partial):
+            model = _SimpleModel()
+            loader(str(tmp_path), model)
+            assert _weight(model) == 2.0
+
+    @pytest.mark.parametrize("loader", [load_checkpoint, load_inference_weights, load_model_weights_partial])
+    def test_training_state_file_without_its_model_file_raises(self, tmp_path, loader):
+        _complete_save(tmp_path, 2, 1.0)
+        _complete_save(tmp_path, 4, 2.0)
+        (tmp_path.resolve() / "_SimpleModel.0.4.pt").unlink()
+        with pytest.raises(FileNotFoundError, match=r"_SimpleModel\.0\.4\.pt"):
+            loader(str(tmp_path), model=_SimpleModel())
+
+    def test_newest_complete_save_is_loaded(self, tmp_path):
+        _complete_save(tmp_path, 2, 1.0)
+        _complete_save(tmp_path, 4, 2.0)
+        model = _SimpleModel()
+        assert load_checkpoint(str(tmp_path), model=model) == 4
+        assert _weight(model) == 2.0
+
+    def test_inference_without_any_model_file_raises(self, tmp_path):
+        """Generation must not run with the initial random weights."""
+        (tmp_path / "model_args.json").write_text("{}")
+        with pytest.raises(FileNotFoundError, match=r"No model file _SimpleModel\.0\.\*\.pt"):
+            load_inference_weights(str(tmp_path), _SimpleModel())
+
+    def test_inference_reads_only_the_name_of_the_training_state_file(self, tmp_path):
+        _complete_save(tmp_path, 4, 2.0)
+        (tmp_path.resolve() / "checkpoint.0.4.pt").write_bytes(b"not a torch file")
+        model = _SimpleModel()
+        load_inference_weights(str(tmp_path), model)
+        assert _weight(model) == 2.0
+
+
+############################################################################
 #                     GroupNorm layout (apex <-> torch)                     #
 ############################################################################
 
@@ -365,12 +479,17 @@ class TestMatchGroupNormLayout:
         assert converted.keys() == state.keys()
         assert all(converted[k] is state[k] for k in state)
 
-    def test_load_checkpoint_apex_checkpoint_into_torch_model(self, tmp_path):
+    @pytest.mark.parametrize("loader", ["load_checkpoint", "load_inference_weights"])
+    def test_apex_checkpoint_into_torch_model(self, tmp_path, loader):
         apex_model = _NormModel(apex=True)
         apex_model.load_state_dict(_trained_apex_state())
-        save_checkpoint(str(tmp_path), model=apex_model, epoch=0)
+        opt = torch.optim.SGD(apex_model.parameters(), lr=0.01)
+        save_checkpoint(str(tmp_path), model=apex_model, optimizer=opt, epoch=0)
         model = _NormModel(apex=False)
-        load_checkpoint(str(tmp_path), model=model, epoch=0)
+        if loader == "load_checkpoint":
+            load_checkpoint(str(tmp_path), model=model, epoch=0)
+        else:
+            load_inference_weights(str(tmp_path), model)
         assert torch.equal(model.norm.weight.data, apex_model.norm.gn.weight.data)
         assert torch.equal(model.conv.weight.data, apex_model.conv.weight.data)
 

@@ -318,8 +318,11 @@ remote tracking server (omit/`null` to log locally in the run dir). See
 python src/hirad/training/train.py --config-name=training_era_real_regression.yaml
 ```
 
-Checkpoints and logs land in `hydra.run.dir` (under `checkpoint_dir`). Training resumes
-automatically from the latest checkpoint found there if you restart with the same run dir.
+Checkpoints and logs land in `hydra.run.dir` (under `checkpoint_dir`). Each save at N processed
+samples writes the model file `<ModelClass>.0.N.pt`, then the training-state file
+`checkpoint.0.N.pt` (optimizer state and N). Training resumes automatically if you restart with
+the same run dir: from the newest `checkpoint.0.N.pt` and the model file of that same N. A model
+file without its training-state file (a save that was cut short) is ignored.
 
 ### 2. Train the diffusion stage
 

@@ -10,7 +10,7 @@ from hirad.utils.console import PythonLogger
 from hirad.datasets import DownscalingDataset
 from hirad.models import UNet, EDMPrecondSuperResolution
 from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
-from hirad.utils.checkpoint import load_checkpoint
+from hirad.utils.checkpoint import load_inference_weights
 
 
 class TrainingManagerBase(ABC):
@@ -266,7 +266,7 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
 
         regression_net = UNet(**regression_model_args)
 
-        _ = load_checkpoint(
+        load_inference_weights(
             path=regression_checkpoint_path,
             model=regression_net,
             device=self.dist.device

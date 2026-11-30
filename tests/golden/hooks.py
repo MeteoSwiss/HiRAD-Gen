@@ -163,7 +163,7 @@ def install_generate_hooks(rec: Recorder) -> None:
 def install_train_hooks(rec: Recorder) -> None:
     from hirad.training import train as train_module
     from hirad.training.training_manager import TrainingManagerCorrDiff
-    from hirad.utils.checkpoint import _get_checkpoint_filename, match_group_norm_layout
+    from hirad.utils.checkpoint import _newest_model_file, match_group_norm_layout
 
     install_network_hooks(rec)
 
@@ -261,7 +261,7 @@ def install_train_hooks(rec: Recorder) -> None:
 
     def recording_load_partial(path, model, device="cpu"):
         module = getattr(model, "module", model)
-        file_name = _get_checkpoint_filename(path, module.__class__.__name__)
+        file_name = _newest_model_file(path, module.__class__.__name__)
         # Keys as the loader sees them (GroupNorm parameters moved to the model's layout).
         pretrained = match_group_norm_layout(torch.load(file_name, map_location="cpu"), module)
         current = module.state_dict()
