@@ -66,6 +66,11 @@ class Generator():
         self.inference_mode = inference_mode
         self.ensemble_size = ensemble_size
         self.dist = dist
+        if net_res is not None and hr_mean_conditioning and net_reg is None:
+            raise ValueError(
+                "hr_mean_conditioning needs the regression model: the diffusion model takes the "
+                "regression mean as input"
+            )
         self.get_rank_batches()
         self.patching = None
         self._timings: dict[str, float] = defaultdict(float)
@@ -127,6 +132,7 @@ class Generator():
             _step_timings: dict = {} if not skip_timing else None
             _t = _sync_t if not skip_timing else (lambda: 0.0)
 
+            image_reg = None  # stays None without a regression model (diffusion mode, no conditioning)
             if self.net_reg:
                 with nvtx.annotate("regression_model", color="yellow"):
                     _t0 = _t()
@@ -203,7 +209,15 @@ class Generator():
             # It is returned as a third value for autoregressive rollout history: members are split
             # across ranks with a split that is stable across steps, so each rank can carry its own
             # members' predictions forward without any gather/broadcast (see generate.py rollout).
-            image_out_local = image_out
+            # The history is the full prediction, which is what the model was trained with, also in
+            # diffusion mode, where the output is the residual alone.
+            if self.inference_mode == "diffusion" and image_reg is not None:
+                image_out_local = image_reg[0:1,::] + image_res
+            else:
+                image_out_local = image_out
+            # Regression mean returned alongside the ensemble (written as the regression
+            # prediction); None when no regression model ran.
+            reg_out = image_reg[0:1,::] if image_reg is not None else None
 
             # Gather tensors on rank 0 (full ensemble, for writing output only).
             if self.dist.world_size > 1:
@@ -226,11 +240,11 @@ class Generator():
                             gathered = gathered[
                                 torch.as_tensor(self.member_order, device=gathered.device)
                             ]
-                        return gathered, image_reg[0:1,::], image_out_local
+                        return gathered, reg_out, image_out_local
                     return gathered[0:1,::], None, image_out_local
                 else:
                     return None, None, image_out_local
             else:
                 if self.inference_mode != "regression":
-                    return image_out, image_reg[0:1,::], image_out_local
+                    return image_out, reg_out, image_out_local
                 return image_out, None, image_out_local

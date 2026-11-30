@@ -104,7 +104,16 @@ def main(cfg: DictConfig) -> None:
     if cfg.generation.inference_mode == "regression":
         load_net_reg, load_net_res = True, False
     elif cfg.generation.inference_mode == "diffusion":
-        load_net_reg, load_net_res = False, True
+        # The output is the diffusion residual in physical units: full prediction minus the
+        # regression mean. So the regression is always needed, to define the residual and (with
+        # hr_mean_conditioning) as the diffusion model's input. A residual is not a forecast, so
+        # it is never written as GRIB (EvalML reads the GRIB output as forecasts).
+        load_net_reg, load_net_res = True, True
+        if getattr(getattr(cfg.generation, "io", None), "output_format", "torch") != "torch":
+            raise ValueError(
+                "inference_mode 'diffusion' writes the residual, not a forecast: set "
+                "generation.io.output_format=torch (GRIB output is not allowed in this mode)"
+            )
     elif cfg.generation.inference_mode == "all":
         load_net_reg, load_net_res = True, True
     else:
@@ -496,7 +505,17 @@ def main(cfg: DictConfig) -> None:
                         batch_size = image_out.shape[0]
                         # write out data in a seperate thread so we don't hold up inferencing
                         image_tar = image_tar[0].squeeze().cpu().numpy()
-                        prediction_ensemble = dataset.denormalize_output(image_out).squeeze().flip(-2).cpu().numpy()
+                        if cfg.generation.inference_mode == "diffusion":
+                            # Residual in physical units: full prediction minus regression mean.
+                            # (Denormalizing the normalized residual itself would add the channel
+                            # mean and, for tp, apply the Box-Cox inverse.) tp can be negative.
+                            prediction_phys = (
+                                dataset.denormalize_output(image_reg + image_out)
+                                - dataset.denormalize_output(image_reg)
+                            )
+                        else:
+                            prediction_phys = dataset.denormalize_output(image_out)
+                        prediction_ensemble = prediction_phys.squeeze().flip(-2).cpu().numpy()
                         baseline = dataset.denormalize_input(image_lr)[0].squeeze().flip(-2).cpu().numpy()
                         if image_reg is not None:
                             mean_pred = dataset.denormalize_output(image_reg)[0].squeeze().flip(-2).cpu().numpy()

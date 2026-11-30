@@ -428,8 +428,10 @@ hydra:
 
 Notes:
 
-- Depending on `inference_mode`, you must supply the corresponding checkpoint(s). `all` needs
-  both; `regression`/`diffusion` need only one.
+- Checkpoints per `inference_mode`: `regression` needs only `reg_ckpt_path`; `all` and
+  `diffusion` need both. `diffusion` writes the diffusion residual in physical units (full
+  prediction minus the regression mean), not a forecast, so it allows only
+  `output_format: 'torch'`.
 - `output_format: 'torch'` writes raw tensors; `'grib'` writes GRIB (needs
   `grib_template_path`); `'both'` writes both.
 - **Forecast precipitation.** For forecast inputs, `accumulate_tp` controls whether saved `tp`

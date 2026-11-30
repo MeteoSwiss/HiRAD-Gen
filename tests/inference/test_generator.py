@@ -1,11 +1,13 @@
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+import hirad.inference.generator as generator_module
 from hirad.inference.generator import Generator, gather_members
 
 
@@ -98,3 +100,64 @@ class TestGatherMembers:
     def test_count_mismatch_raises(self):
         with pytest.raises(RuntimeError, match="holds 2 members but the split assigns it 3"):
             gather_members(torch.zeros(2, 1, 1, 1), [3, 3], rank=0, world_size=2)
+
+
+class TestInferenceModes:
+    """generate() per inference mode, with the regression and diffusion steps stubbed out:
+    regression mean = 10, diffusion residual = 1 (3 members)."""
+
+    REG = torch.full((1, 4, 8, 8), 10.0)
+    RES = torch.full((3, 4, 8, 8), 1.0)
+
+    def _generate(self, monkeypatch, mode, net_reg, hr_mean_conditioning):
+        calls = {"regression": 0}
+
+        def regression_step(**kwargs):
+            calls["regression"] += 1
+            return self.REG.clone()
+
+        def diffusion_step(**kwargs):
+            calls["mean_hr"] = kwargs["mean_hr"]
+            return self.RES.clone()
+
+        monkeypatch.setattr(generator_module, "regression_step", regression_step)
+        monkeypatch.setattr(generator_module, "diffusion_step", diffusion_step)
+        gen = Generator(
+            net_reg=net_reg, net_res=MagicMock(), batch_size=4, ensemble_size=3,
+            hr_mean_conditioning=hr_mean_conditioning, n_out_channels=4, inference_mode=mode,
+            dist=SimpleNamespace(rank=0, world_size=1),
+        )
+        gen.sampler = MagicMock()
+        out, reg, history = gen.generate(torch.zeros(1, 3, 8, 8), skip_timing=True)
+        calls["history"] = history
+        return out, reg, calls
+
+    def test_diffusion_mode_with_mean_conditioning(self, monkeypatch):
+        """The regression runs as conditioning; the output is the residual alone, but the rollout
+        history is the full prediction (what the model was trained with)."""
+        out, reg, calls = self._generate(monkeypatch, "diffusion", MagicMock(), True)
+        assert calls["regression"] == 1
+        assert torch.equal(calls["mean_hr"], self.REG)
+        assert torch.equal(out, self.RES)
+        assert torch.equal(reg, self.REG)
+        assert torch.equal(calls["history"], self.REG + self.RES)
+
+    def test_diffusion_mode_without_regression(self, monkeypatch):
+        out, reg, calls = self._generate(monkeypatch, "diffusion", None, False)
+        assert calls["regression"] == 0 and calls["mean_hr"] is None
+        assert torch.equal(out, self.RES)
+        assert reg is None
+
+    def test_all_mode_adds_regression_mean(self, monkeypatch):
+        out, reg, calls = self._generate(monkeypatch, "all", MagicMock(), True)
+        assert torch.equal(out, self.REG + self.RES)
+        assert torch.equal(reg, self.REG)
+        assert torch.equal(calls["history"], self.REG + self.RES)
+
+    def test_mean_conditioning_without_regression_model_raises(self):
+        with pytest.raises(ValueError, match="hr_mean_conditioning needs the regression model"):
+            Generator(
+                net_reg=None, net_res=MagicMock(), batch_size=4, ensemble_size=3,
+                hr_mean_conditioning=True, n_out_channels=4, inference_mode="diffusion",
+                dist=SimpleNamespace(rank=0, world_size=1),
+            )
