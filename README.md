@@ -16,7 +16,8 @@ This README explains, in order:
 - [Configuration layout](#configuration-layout) — how the Hydra configs compose.
 - [Extending HiRAD-Gen](#extending-hirad-gen-custom-datasets) — custom datasets, losses, models.
 - [Running on CSCS Alps](#running-on-cscs-alps-claridensantis) — cluster/SLURM specifics.
-- [MeteoSwiss-internal tools](#meteoswiss-internal-tools) — EvalML and internal data paths.
+- [MeteoSwiss-internal tools](#meteoswiss-internal-tools) — internal data paths.
+- [EvalML](#evalml) — evaluating results in EvalML (MeteoSwiss-internal).
 
 The first sections are platform-independent: they describe the codebase and its interfaces.
 Everything specific to the CSCS Alps cluster (SLURM, the container image, accounts) lives in
@@ -832,39 +833,6 @@ Replace these with your own anemoi stores to run elsewhere. The grid-info files 
 training manager and `generate.py`; a new **irregular** grid needs code changes across all three. A
 new **regular**-grid anemoi target needs none of this — it runs config-only (see
 [Extending HiRAD-Gen → Case A](#extending-hirad-gen-custom-datasets)).
-
-### EvalML
-
-EvalML is MeteoSwiss's evaluation framework. Displaying HiRAD-Gen results in EvalML is
-work-in-progress and runs on the **Balfrin** cluster.
-
-After running inference with GRIB output, copy the `grib` directory to Balfrin. (Its
-subdirectories are dates, each containing a further `grib` subdirectory.)
-
-```bash
-# On your local machine
-scp -r santis:/capstor/scratch/cscs/<user>/outputs/generation/<run>/grib/ .
-scp -r grib/ balfrin:/store_new/mch/msopr/ml/evalml/hirad_grib_data/
-```
-
-On Balfrin:
-
-1. Clone https://github.com/MeteoSwiss/evalml/ and check out `feat/hirad-integration` (adds
-   running models directly from GRIB).
-2. Follow EvalML's [installation](https://github.com/MeteoSwiss/evalml/tree/feat/hirad-integration#installation).
-3. Edit `tests/integration/configs/hirad.yaml` — set the base `dates` to the init times in your
-   data (and optionally `steps` under `grib_forecaster` and `config_label`).
-4. Run the experiment:
-   ```bash
-   evalml experiment tests/integration/configs/hirad.yaml
-   ```
-   Results appear under `output/results/<date>_hirad-forecast-test-1.0-<key>`.
-</content>
-</invoke>
-ntent>
-</invoke>
-
-Your results will appear in relative path `output/results/<date>_hirad-forecast-test-1.0-<some key thing>`
 
 ## EvalML
 
