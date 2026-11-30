@@ -300,6 +300,67 @@ class TestDiffusionStep:
                 device=torch.device("cpu"),
             )
 
+    def test_batches_smaller_than_seed_batch_size(self):
+        """img_lr/lead_time_label expanded to seed_batch_size 4 while this rank's batches have
+        2 and 1 members (members split across GPUs / ensemble not a multiple of the batch)."""
+        seen = []
+
+        def sampler_fn(net, latents, img_lr, randn_like=None, _timings=None, **kwargs):
+            seen.append((latents.shape[0], img_lr.shape[0], kwargs["lead_time_label"].shape[0]))
+            return torch.zeros_like(latents)
+
+        img_lr = torch.randn(1, 3, 8, 8).expand(4, -1, -1, -1)
+        lead_time = torch.tensor([[2.0]]).expand(4, 1)
+        out = diffusion_step(
+            net=MagicMock(),
+            sampler_fn=sampler_fn,
+            img_shape=(8, 8),
+            img_out_channels=4,
+            rank_batches=[[0, 1], [2], [3, 4]],
+            img_lr=img_lr,
+            rank=0,
+            device=torch.device("cpu"),
+            lead_time_label=lead_time,
+        )
+        assert out.shape == (5, 4, 8, 8)
+        assert seen == [(2, 2, 2), (1, 1, 1), (2, 2, 2)]
+
+    def test_full_seed_batch_passes_img_lr_unchanged(self):
+        seen = []
+
+        def sampler_fn(net, latents, img_lr, randn_like=None, _timings=None, **kwargs):
+            seen.append(img_lr)
+            return torch.zeros_like(latents)
+
+        img_lr = torch.randn(2, 3, 8, 8)
+        diffusion_step(
+            net=MagicMock(),
+            sampler_fn=sampler_fn,
+            img_shape=(8, 8),
+            img_out_channels=4,
+            rank_batches=[[0, 1]],
+            img_lr=img_lr,
+            rank=0,
+            device=torch.device("cpu"),
+        )
+        assert torch.equal(seen[0], img_lr) and seen[0].data_ptr() == img_lr.data_ptr()
+
+    def test_rank_without_members_returns_empty(self):
+        """Fewer members than GPUs: this rank's only batch is empty (tensor_split of the seeds)."""
+        sampler_fn = MagicMock()
+        out = diffusion_step(
+            net=MagicMock(),
+            sampler_fn=sampler_fn,
+            img_shape=(8, 8),
+            img_out_channels=4,
+            rank_batches=[torch.tensor([], dtype=torch.int64)],
+            img_lr=torch.randn(1, 3, 8, 8).expand(4, -1, -1, -1),
+            rank=2,
+            device=torch.device("cpu"),
+        )
+        assert out.shape == (0, 4, 8, 8) and out.dtype == torch.float64
+        sampler_fn.assert_not_called()
+
     def test_generates_correct_number_of_samples(self):
         net = MagicMock()
         generated = torch.randn(1, 4, 8, 8)

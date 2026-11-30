@@ -19,6 +19,33 @@ def _sync_t() -> float:
         torch.cuda.synchronize()
     return time.perf_counter()
 
+
+def gather_members(image_out: torch.Tensor, counts: list[int], rank: int, world_size: int):
+    """Gather every rank's ensemble members on rank 0, concatenated in rank order.
+
+    counts[r] is the number of members on rank r. Ranks can hold different numbers of members
+    (11 members on 4 GPUs: 3/3/3/2), but gather needs the same tensor size from every rank, and
+    NCCL does not check it: a smaller tensor leaves rank 0 waiting forever. So each rank pads to
+    the largest count and rank 0 drops the padding; with an even split nothing is padded.
+    Returns the members on rank 0 and None on the other ranks.
+    """
+    if image_out.shape[0] != counts[rank]:
+        raise RuntimeError(
+            f"Rank {rank} holds {image_out.shape[0]} members but the split assigns it {counts[rank]}"
+        )
+    n_max = max(counts)
+    send = image_out
+    if send.shape[0] < n_max:
+        send = torch.cat([send, send.new_zeros((n_max - send.shape[0], *send.shape[1:]))])
+    # gather copies raw memory, so every rank sends the same layout
+    send = send.contiguous()
+    gathered = [torch.zeros_like(send) for _ in range(world_size)] if rank == 0 else None
+    gather(send, gather_list=gathered, dst=0)
+    if rank != 0:
+        return None
+    return torch.cat([g[:n] for g, n in zip(gathered, counts)])
+
+
 class Generator():
     def __init__(self, 
                 net_reg: torch.nn.Module, 
@@ -52,6 +79,27 @@ class Generator():
         ) * self.dist.world_size
         all_batches = torch.as_tensor(seeds).tensor_split(num_batches)
         self.rank_batches = all_batches[self.dist.rank :: self.dist.world_size]
+        # Members per rank; unequal when the ensemble size is not a multiple of the number of
+        # ranks (11 members on 4 GPUs: 3/3/3/2), which the gather in generate() must handle.
+        self.rank_member_counts = [
+            sum(len(b) for b in all_batches[r :: self.dist.world_size])
+            for r in range(self.dist.world_size)
+        ]
+        # Rank 0 gathers the members rank by rank, which is not the seed order when a rank has
+        # more than one batch (21 members on 4 GPUs gather as seeds 0-2, 12-14, 3-5, 15-16, ...).
+        # gathered[member_order] restores the order of `seeds`, so member i is the same sample
+        # whatever the number of GPUs. None when the gathered order already is the seed order.
+        offsets = np.cumsum([0] + [len(b) for b in all_batches])
+        gathered_positions = [
+            p
+            for r in range(self.dist.world_size)
+            for i in range(r, len(all_batches), self.dist.world_size)
+            for p in range(offsets[i], offsets[i + 1])
+        ]
+        member_order = np.argsort(gathered_positions)
+        self.member_order = (
+            None if np.array_equal(member_order, np.arange(len(seeds))) else member_order
+        )
 
     def initialize_sampler(self, sampler_type, **sampler_args):
         if sampler_type == "stochastic":
@@ -159,31 +207,27 @@ class Generator():
 
             # Gather tensors on rank 0 (full ensemble, for writing output only).
             if self.dist.world_size > 1:
-                if self.dist.rank == 0:
-                    gathered_tensors = [
-                        torch.zeros_like(
-                            image_out, dtype=image_out.dtype, device=image_out.device
-                        )
-                        for _ in range(self.dist.world_size)
-                    ]
-                else:
-                    gathered_tensors = None
-
+                # The regression output is one field on every rank; otherwise each rank holds its
+                # own members (rank_member_counts).
+                counts = (
+                    [image_out.shape[0]] * self.dist.world_size
+                    if self.inference_mode == "regression" else self.rank_member_counts
+                )
                 _t0 = _t()
                 torch.distributed.barrier()
-                gather(
-                    image_out,
-                    gather_list=gathered_tensors if self.dist.rank == 0 else None,
-                    dst=0,
-                )
+                gathered = gather_members(image_out, counts, self.dist.rank, self.dist.world_size)
                 if not skip_timing:
                     self._timings["gather"] += _t() - _t0
                     self._timing_counts["gather"] += 1
 
                 if self.dist.rank == 0:
                     if self.inference_mode != "regression":
-                        return torch.cat(gathered_tensors), image_reg[0:1,::], image_out_local
-                    return torch.cat(gathered_tensors)[0:1,::], None, image_out_local
+                        if self.member_order is not None:
+                            gathered = gathered[
+                                torch.as_tensor(self.member_order, device=gathered.device)
+                            ]
+                        return gathered, image_reg[0:1,::], image_out_local
+                    return gathered[0:1,::], None, image_out_local
                 else:
                     return None, None, image_out_local
             else:

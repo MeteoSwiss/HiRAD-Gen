@@ -175,7 +175,10 @@ def diffusion_step(
     rank_batches : list
         List of batches of seeds to process.
     img_lr : torch.Tensor
-        Low-resolution input image with shape (seed_batch_size, channels_lr, height, width).
+        Low-resolution input image with shape (seed_batch_size, channels_lr, height, width),
+        i.e. at least as many copies as the largest batch in `rank_batches`. A smaller batch
+        (members split across GPUs, or an ensemble size that is not a multiple of the seed
+        batch size) uses its first len(batch) copies.
     rank : int, optional
         Rank of the current process for distributed processing.
     device : torch.device, optional
@@ -184,8 +187,8 @@ def diffusion_step(
         High-resolution mean tensor to be used as an additional input,
         with shape (1, channels_hr, height, width). Default is None.
     lead_time_label : torch.Tensor, optional
-        Lead time label tensor for temporal conditioning,
-        with shape (batch_size, lead_time_dims). Default is None.
+        Lead time label tensor for temporal conditioning, with shape
+        (batch_size, lead_time_dims); trimmed to each batch like `img_lr`. Default is None.
     static_channels : torch.Tensor, optional
         Static channels input of shape (C_static, H, W).
     date_embedding : torch.Tensor, optional
@@ -197,7 +200,9 @@ def diffusion_step(
     -------
     torch.Tensor
         Generated images concatenated across batches with shape
-        (seed_batch_size * len(rank_batches), out_channels, height, width).
+        (total number of seeds in rank_batches, out_channels, height, width). Empty (0 members,
+        float64 like the sampler output) when every batch is empty, i.e. this rank got no members
+        because the ensemble is smaller than the number of GPUs.
     """
 
     # Check img_lr dimensions match expected shape
@@ -250,9 +255,19 @@ def diffusion_step(
             batch_size = len(batch_seeds)
             if batch_size == 0:
                 continue
-            if batch_size != img_lr.shape[0]:
+            # img_lr (and the lead-time label) come expanded to the full seed batch size, but a
+            # batch can be smaller (members split across GPUs, or an ensemble size that is not a
+            # multiple of the seed batch size): use as many copies as this batch has members.
+            if batch_size > img_lr.shape[0]:
                 raise ValueError(
                     f"Batch size {batch_size} does not match img_lr batch size {img_lr.shape[0]}"
+                    " (img_lr needs at least as many copies as the largest batch)"
+                )
+            batch_img_lr = img_lr[:batch_size]
+            if lead_time_label is not None:
+                additional_args["lead_time_label"] = (
+                    lead_time_label[:batch_size]
+                    if lead_time_label.shape[0] > batch_size else lead_time_label
                 )
 
             if prev_hr is not None:
@@ -267,7 +282,7 @@ def diffusion_step(
             rnd = StackedRandomGenerator(device, batch_seeds)
             latents = rnd.randn(
                 [
-                    img_lr.shape[0],
+                    batch_size,
                     img_out_channels,
                     img_shape[0],
                     img_shape[1],
@@ -279,7 +294,7 @@ def diffusion_step(
             batch_timings: dict = {} if _timings is not None else None
             with torch.inference_mode():
                 images = sampler_fn(
-                    net, latents, img_lr, randn_like=rnd.randn_like,
+                    net, latents, batch_img_lr, randn_like=rnd.randn_like,
                     _timings=batch_timings, **additional_args
                 )
             _t_sampler = _t()
@@ -291,6 +306,10 @@ def diffusion_step(
                     _timings[k] = _timings.get(k, 0.0) + v
 
             all_images.append(images)
+    if not all_images:
+        # No members on this rank (fewer members than GPUs). Return an empty result so the rank
+        # still takes part in the gather; float64 matches what stochastic_sampler returns.
+        return torch.empty((0, img_out_channels, *img_shape), dtype=torch.float64, device=device)
     return torch.cat(all_images)
 
 

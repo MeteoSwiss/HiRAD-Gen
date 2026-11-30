@@ -371,8 +371,8 @@ def main(cfg: DictConfig) -> None:
                 rollout_reset_hours = cfg.generation.get("rollout_reset_hours", None)
                 # Autoregressive rollout supports multi-rank: the ensemble is split across ranks
                 # (Generator.get_rank_batches) and all ranks step the same time sequence in
-                # lockstep. The carried history (ensemble mean) only exists on rank 0 after the
-                # gather, so it is computed there and broadcast to all ranks each step (below).
+                # lockstep. Each rank carries its own members' predictions as their history
+                # (below), so the history needs no gather or broadcast.
                 prev_out = None
                 prev_pos = None
 
