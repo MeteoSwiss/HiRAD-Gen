@@ -17,7 +17,8 @@ import mlflow
 
 from hirad.distributed import DistributedManager
 from hirad.utils.console import PythonLogger, RankZeroLoggingWrapper
-from hirad.utils.config_checks import check_training_config, date_embedding_channels
+from hirad.utils.config_checks import check_training_config
+from hirad.models.conditioning import date_embedding_channels
 from hirad.utils.train_helpers import set_seed, configure_cuda_for_consistent_precision, \
                                         set_patch_shape, compute_num_accumulation_rounds, calculate_patch_per_iter, \
                                         is_time_for_periodic_task, handle_and_clip_gradients, \

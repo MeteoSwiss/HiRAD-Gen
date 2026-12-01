@@ -21,6 +21,7 @@ import time
 import torch
 from torch import Tensor
 
+from hirad.models.conditioning import diffusion_conditioning
 from hirad.utils.patching import GridPatching2D
 
 
@@ -199,71 +200,17 @@ def stochastic_sampler(
 
     batch_size = img_lr.shape[0]
 
-    # conditioning = [mean_hr, img_lr, global_lr, pos_embd]
-    x_lr = img_lr
-    if mean_hr is not None:
-        if mean_hr.shape[-2:] != img_lr.shape[-2:]:
-            raise ValueError(
-                f"mean_hr and img_lr must have the same height and width, "
-                f"but found {mean_hr.shape[-2:]} vs {img_lr.shape[-2:]}."
-            )
-        x_lr = torch.cat((mean_hr.expand(x_lr.shape[0], -1, -1, -1), x_lr), dim=1)
-
-    if static_channels is not None:
-        # Expand static channels to batch size
-        if static_channels.shape[-2:] != img_lr.shape[-2:]:
-            raise ValueError(
-                f"mean_hr and img_lr must have the same height and width, "
-                f"but found {mean_hr.shape[-2:]} vs {img_lr.shape[-2:]}."
-            )
-        static_expanded = static_channels.expand(batch_size, -1, -1, -1)
-        x_lr = torch.cat((x_lr, static_expanded), dim=1)
-
-    # input and position padding + patching
+    x_lr = diffusion_conditioning(
+        img_lr, static_channels, date_embedding, channels_last=use_apex_gn,
+        hr_mean=mean_hr, history=prev_hr, patching=patching,
+    )
     if patching:
-        # print(f"Input for generator beofre patching {x_lr.shape}")
-        # Patched conditioning [x_lr, mean_hr]
-        if static_channels is not None:
-            img_lr = torch.cat(
-                (img_lr, static_channels.expand(img_lr.shape[0], *static_channels.shape[1:])),
-                dim=1,
-            )
-        # print(f"Shape of img_lr after static channels diffusion patching: img_lr {img_lr.shape}")
-        if date_embedding is not None:
-            date_embedding = date_embedding[:, :, None, None].expand(img_lr.shape[0], date_embedding.shape[1], *img_lr.shape[2:])
-            if use_apex_gn:
-                date_embedding = date_embedding.to(img_lr.dtype, non_blocking=True).to(memory_format=torch.channels_last)
-            else:
-                date_embedding = date_embedding.to(img_lr.dtype, non_blocking=True).contiguous()
-            img_lr = torch.cat((img_lr, date_embedding), dim=1)
-        # Previous-HR history conditioning: the last block of the interpolated conditioning
-        # (matches the training patched order, so patching.apply crops it per patch).
-        # History must be CROPPED with the patch (the input=x_lr path, aligned with the latents the
-        # net denoises), NOT bilinearly downsampled to a whole-domain thumbnail via additional_input.
-        # Mirrors the training fix in ResidualLoss.
-        if prev_hr is not None:
-            x_lr = torch.cat((x_lr, prev_hr.expand(x_lr.shape[0], -1, -1, -1)), dim=1)
-        # (batch_size * patch_num, C_in + C_out, patch_shape_y, patch_shape_x)
-        x_lr = patching.apply(input=x_lr, additional_input=img_lr)
-        # print(f"Input for generator after patching {x_lr.shape}")
         # Function to select the correct positional embedding for each patch
         def patch_embedding_selector(emb):
             # emb: (N_pe, image_shape_y, image_shape_x)
             # return: (batch_size * patch_num, N_pe, patch_shape_y, patch_shape_x)
             return patching.apply(emb[None].expand(batch_size, -1, -1, -1))
-
     else:
-        if date_embedding is not None:
-            date_embedding = date_embedding[:, :, None, None].expand(x_lr.shape[0], date_embedding.shape[1], *x_lr.shape[2:])
-            if use_apex_gn:
-                date_embedding = date_embedding.to(x_lr.dtype, non_blocking=True).to(memory_format=torch.channels_last)
-            else:
-                date_embedding = date_embedding.to(x_lr.dtype, non_blocking=True).contiguous()
-            x_lr = torch.cat((x_lr, date_embedding), dim=1)
-        # Previous-HR history conditioning as the last block (matches training non-patched order).
-        if prev_hr is not None:
-            x_lr = torch.cat((x_lr, prev_hr.expand(x_lr.shape[0], -1, -1, -1)), dim=1)
-
         patch_embedding_selector = None
 
     # In lead-time mode the net selects positional embeddings via global_index rather than

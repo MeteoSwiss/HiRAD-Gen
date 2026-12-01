@@ -23,6 +23,7 @@ from typing import Callable, Optional, Tuple, Union
 import numpy as np
 import torch
 
+from hirad.models.conditioning import diffusion_conditioning, regression_conditioning
 from hirad.utils.patching import RandomPatching2D
 
 
@@ -129,19 +130,7 @@ class RegressionLoss:
 
         zero_input = torch.zeros_like(y, device=img_clean.device)
 
-        if static_channels is not None:
-            y_lr = torch.cat(
-                (y_lr, static_channels.expand(y_lr.shape[0], *static_channels.shape[1:])),
-                dim=1,
-            )
-
-        if date_embedding is not None:
-            date_embedding = date_embedding[:, :, None, None].expand(*date_embedding.shape[:2], *y_lr.shape[2:])
-            if use_apex_gn:
-                date_embedding = date_embedding.to(y_lr.dtype, non_blocking=True).to(memory_format=torch.channels_last)
-            else:
-                date_embedding = date_embedding.to(y_lr.dtype, non_blocking=True).contiguous() 
-            y_lr = torch.cat((y_lr, date_embedding), dim=1)
+        y_lr = regression_conditioning(y_lr, static_channels, date_embedding, channels_last=use_apex_gn)
 
         if lead_time_label is not None:
             D_yn = net(
@@ -430,31 +419,12 @@ class ResidualLoss:
         )
         y = y_tot[:, : img_clean.shape[1], :, :]
         y_lr = y_tot[:, img_clean.shape[1] :, :, :]
-        y_lr_res = y_lr
         batch_size = y.shape[0]
-
-        # print(f"Shape of y: {y.shape}, y_lr: {y_lr.shape}")
 
         # if using multi-iterations of patching, switch to optimized version
         if not use_patch_grad_acc or self.y_mean is None:
             # form residual
-            if static_channels is not None:
-                y_lr_res = torch.cat(
-                    (y_lr_res, static_channels.expand(y_lr_res.shape[0], *static_channels.shape[1:])),
-                    dim=1,
-                )
-            # print(f"Shape of y_lr after static channels regression: y_lr_res {y_lr_res.shape} y_lr {y_lr.shape}")
-
-            if date_embedding is not None:
-                date_embedding_reg = date_embedding[:, :, None, None].expand(*date_embedding.shape[:2], *y_lr_res.shape[2:])
-                if use_apex_gn:
-                    date_embedding_reg = date_embedding_reg.to(y_lr_res.dtype, non_blocking=True).to(memory_format=torch.channels_last)
-                else:
-                    date_embedding_reg = date_embedding_reg.to(y_lr_res.dtype, non_blocking=True).contiguous() 
-                y_lr_res = torch.cat((y_lr_res, date_embedding_reg), dim=1)
-
-            # print(f"Shape of y_lr after date embedding regression: y_lr_res {y_lr_res.shape} y_lr {y_lr.shape}")
-            
+            y_lr_res = regression_conditioning(y_lr, static_channels, date_embedding, channels_last=use_apex_gn)
             if lead_time_label is not None:
                 y_mean = self.regression_net(
                     torch.zeros_like(y, device=img_clean.device),
@@ -473,77 +443,22 @@ class ResidualLoss:
 
         y = y - self.y_mean
 
-        # print(f"Shape of y after residual: y {y.shape} y_lr {y_lr.shape}")
-
-        if self.hr_mean_conditioning:
-            y_lr = torch.cat((self.y_mean, y_lr), dim=1)
-
-        # print(f"Shape of y_lr after hr mean conditioning: y_lr {y_lr.shape}")
-
-        if static_channels is not None:
-            y_lr = torch.cat(
-                (y_lr, static_channels.expand(y_lr.shape[0], *static_channels.shape[1:])),
-                dim=1,
-            )
-
-        # print(f"Shape of y_lr after static channels diffusion: y_lr {y_lr.shape}")
-
-        # Previous-HR history conditioning: the (masked) normalized previous HR field, appended
-        # as the LAST block of the conditioning so it lands just before the model's positional /
-        # lead-time embeddings (keeps the warm-start alignment; see create_model). In patched mode
-        # it rides the interpolated-conditioning (img_lr) path so patching.apply crops it per patch.
+        # Previous-HR history conditioning: the (masked) normalized previous HR field.
         hist = (
             self._build_history(prev_hr, has_prev, y)
             if self.prev_hr_conditioning and prev_hr is not None
             else None
         )
-
-        # patchified training
-        # conditioning: cat(y_mean, y_lr, input_interp, pos_embd), 4+12+100+4
-        # removed patch_embedding_selector due to compilation issue with dynamo.
+        y_lr = diffusion_conditioning(
+            y_lr, static_channels, date_embedding, channels_last=use_apex_gn,
+            hr_mean=self.y_mean if self.hr_mean_conditioning else None,
+            history=hist,
+            patching=patching,
+        )
         if patching:
             # Patched residual
             # (batch_size * patch_num, c_out, patch_shape_y, patch_shape_x)
-            y_patched = patching.apply(input=y)
-            # Patched conditioning on y_lr and interp(img_lr)
-            # (batch_size * patch_num, 2*c_in, patch_shape_y, patch_shape_x)
-            if static_channels is not None:
-                img_lr = torch.cat(
-                    (img_lr, static_channels.expand(img_lr.shape[0], *static_channels.shape[1:])),
-                    dim=1,
-                )
-            # print(f"Shape of img_lr after static channels diffusion patching: img_lr {img_lr.shape}")
-            if date_embedding is not None:
-                date_embedding = date_embedding[:, :, None, None].expand(*date_embedding.shape[:2], *img_lr.shape[2:])
-                if use_apex_gn:
-                    date_embedding = date_embedding.to(img_lr.dtype, non_blocking=True).to(memory_format=torch.channels_last)
-                else:
-                    date_embedding = date_embedding.to(img_lr.dtype, non_blocking=True).contiguous()
-                img_lr = torch.cat((img_lr, date_embedding), dim=1)
-            # print(f"Shape of img_lr after date embedding diffusion patching: img_lr {img_lr.shape}")
-            # History is a spatially-varying HR field: it must be CROPPED with the patch (the
-            # `input`=y_lr path, aligned with the residual target), NOT bilinearly downsampled to a
-            # whole-domain thumbnail as global context (the `additional_input`=img_lr path, which is
-            # where the smooth low-res/date/static context belongs). Add it to y_lr, like y_mean.
-            if hist is not None:
-                y_lr = torch.cat((y_lr, hist), dim=1)
-            y_lr_patched = patching.apply(input=y_lr, additional_input=img_lr)
-
-            y = y_patched
-            y_lr = y_lr_patched
-
-        else:
-            if date_embedding is not None:
-                date_embedding = date_embedding[:, :, None, None].expand(*date_embedding.shape[:2], *y_lr.shape[2:])
-                if use_apex_gn:
-                    date_embedding = date_embedding.to(y_lr.dtype, non_blocking=True).to(memory_format=torch.channels_last)
-                else:
-                    date_embedding = date_embedding.to(y_lr.dtype, non_blocking=True).contiguous()
-                y_lr = torch.cat((y_lr, date_embedding), dim=1)
-            if hist is not None:
-                y_lr = torch.cat((y_lr, hist), dim=1)
-
-        # print(f"Final shapes before noise addition: y {y.shape} y_lr {y_lr.shape}")
+            y = patching.apply(input=y)
 
         # Add noise to the latent state
         n, sigma, weight = self.get_noise_params(y)

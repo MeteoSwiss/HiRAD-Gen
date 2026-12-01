@@ -3,8 +3,6 @@ import pytest
 from hirad.utils.config_checks import (
     check_generation_config,
     check_training_config,
-    date_embedding_channels,
-    network_input_channels,
 )
 
 
@@ -93,17 +91,3 @@ class TestGenerationChecks:
     def test_rollout_without_history(self):  # 10
         with pytest.raises(ValueError, match="rollout is True but generation.prev_hr_conditioning is False"):
             _check_generation({"rollout": True})
-
-
-class TestChannelCount:
-    def test_production_era_real(self):
-        """era_real: 13 inputs, 1 static (FIS), n_month_hour_channels 4, 4 outputs. The regression
-        checkpoint has 26 input channels, the patched diffusion (hr_mean, 100 grid channels) 140."""
-        n_date = date_embedding_channels(4)
-        common = dict(n_input=13, n_static=1, n_output=4, n_date=n_date)
-        assert network_input_channels(**common, hr_mean=False, prev_hr=False, patching=False,
-                                      n_grid=4, n_lead_time=0) == 26
-        assert network_input_channels(**common, hr_mean=True, prev_hr=False, patching=True,
-                                      n_grid=100, n_lead_time=0) == 140
-        assert network_input_channels(**common, hr_mean=True, prev_hr=True, patching=True,
-                                      n_grid=100, n_lead_time=0) == 144  # era_real_tc

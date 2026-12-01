@@ -27,6 +27,8 @@ import tqdm
 import earthkit.data as ekd
 from pandas import to_datetime
 
+from hirad.models.conditioning import regression_conditioning
+
 from .function_utils import StackedRandomGenerator
 
 
@@ -99,19 +101,7 @@ def regression_step(
 
     _t = _sync_t if _timings is not None else (lambda: 0.0)
     _t0 = _t()
-    if static_channels is not None:
-        img_lr = torch.cat(
-            (img_lr, static_channels.expand(img_lr.shape[0], *static_channels.shape[1:])),
-            dim=1,
-        )
-
-    if date_embedding is not None:
-        date_embedding = date_embedding[:, :, None, None].expand(*date_embedding.shape[:2], *img_lr.shape[2:])
-        if use_apex_gn:
-            date_embedding = date_embedding.to(img_lr.dtype, non_blocking=True).to(memory_format=torch.channels_last)
-        else:
-            date_embedding = date_embedding.to(img_lr.dtype, non_blocking=True).contiguous()
-        img_lr = torch.cat((img_lr, date_embedding), dim=1)
+    img_lr = regression_conditioning(img_lr, static_channels, date_embedding, channels_last=use_apex_gn)
     _t_prep = _t()
 
     # Perform regression on a single batch element

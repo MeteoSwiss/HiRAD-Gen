@@ -10,38 +10,6 @@ from typing import Dict, List, Mapping
 DIFFUSION_MODELS = ("diffusion", "patched_diffusion")
 
 
-def date_embedding_channels(n_month_hour_channels: int) -> int:
-    """Channels of the date embedding (``make_time_grids``): sin and cos of the hour and the month at
-    ``n_month_hour_channels // 2`` frequencies each."""
-    return 2 * n_month_hour_channels
-
-
-def network_input_channels(
-    n_input: int,
-    n_static: int,
-    n_output: int,
-    n_date: int,
-    *,
-    hr_mean: bool,
-    prev_hr: bool,
-    patching: bool,
-    n_grid: int,
-    n_lead_time: int,
-) -> int:
-    """Conditioning channels the network receives (``img_in_channels``; the noisy target's
-    channels are added by the network wrapper): low-res input, static fields, date embedding,
-    [regression mean], [previous-HR history], [the input and static fields again, interpolated to
-    the full domain, with patching], positional grid embedding, [lead-time embedding]."""
-    channels = n_input + n_static + n_date
-    if hr_mean:
-        channels += n_output
-    if prev_hr:
-        channels += n_output
-    if patching:
-        channels += n_input + n_static
-    return channels + n_grid + n_lead_time
-
-
 def _raise(errors: List[str], what: str) -> None:
     if errors:
         raise ValueError(f"Inconsistent {what} config:\n  - " + "\n  - ".join(errors))

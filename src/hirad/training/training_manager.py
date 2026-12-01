@@ -13,7 +13,7 @@ from hirad.datasets import DownscalingDataset
 from hirad.models import UNet, EDMPrecondSuperResolution
 from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
 from hirad.utils.checkpoint import load_inference_weights
-from hirad.utils.config_checks import network_input_channels
+from hirad.models.conditioning import PREVIOUS_HR, block_offset, conditioning_blocks
 
 VALIDATION_SEED = 0
 
@@ -228,14 +228,16 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
             raise ValueError("lead_time_channels must be set when lead_time_mode is True")
         # Previous-HR history conditioning (temporal correlation) is for the diffusion stage only;
         # generate.py checks a checkpoint against the same count (check_generation_config).
-        img_in_channels = network_input_channels(
+        prev_hr = self.prev_hr_conditioning and cfg_model_name != "regression"
+        blocks = conditioning_blocks(
             n_input_channels, n_static_channels, n_output_channels, self.n_month_hour_channels,
             hr_mean=self.hr_mean_conditioning,
-            prev_hr=self.prev_hr_conditioning and cfg_model_name != "regression",
+            prev_hr=prev_hr,
             patching=self.use_patching,
             n_grid=model_args["N_grid_channels"],
             n_lead_time=model_args["lead_time_channels"] if model_args.get("lead_time_mode", False) else 0,
         )
+        img_in_channels = sum(channels for _, channels in blocks)
         self.logger.info(f"Creating model {cfg_model_name} with {img_in_channels} input channels and {img_out_channels} output channels.")
 
         if cfg_model_name == "regression":
@@ -244,20 +246,12 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
             model = EDMPrecondSuperResolution(img_in_channels=img_in_channels, **model_args)
         model_args["img_in_channels"] = img_in_channels
 
-        if self.prev_hr_conditioning and cfg_model_name != "regression":
-            # The history block is concatenated into the CROPPED conditioning (the `input` path of
-            # patching), right after [regression-mean?, low-res, static], so each patch gets its own
-            # region's previous-HR field aligned with the target. Record where it lands in the
-            # first-conv input (dim 1) so a warm start zero-inits exactly that block and shifts the
-            # pretrained channels after it (see load_model_weights_partial). First-conv input order:
-            # [noisy, y_mean?, low-res, static, HIST, low-res(interp), static(interp), date, pos_embd].
-            hr_mean_ch = n_output_channels if self.hr_mean_conditioning else 0
-            offset = img_out_channels + hr_mean_ch + n_input_channels + n_static_channels
-            if not self.use_patching:
-                # Non-patched: nothing is cropped; history is appended after the date embedding.
-                offset += self.n_month_hour_channels
+        if prev_hr:
+            # Where the history block lands in the first conv's input (the noisy target comes
+            # first), so a warm start zero-inits exactly that block and shifts the pretrained
+            # channels after it (see load_model_weights_partial).
             model.prev_hr_channels = n_output_channels
-            model.prev_hr_insert_offset = offset
+            model.prev_hr_insert_offset = img_out_channels + block_offset(blocks, PREVIOUS_HR)
 
         return model, model_args
 

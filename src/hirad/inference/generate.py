@@ -24,7 +24,8 @@ from hirad.utils.inference_utils import (
 )
 from hirad.utils.function_utils import get_time_from_range
 from hirad.utils.checkpoint import load_inference_weights
-from hirad.utils.config_checks import check_generation_config, date_embedding_channels, network_input_channels
+from hirad.utils.config_checks import check_generation_config
+from hirad.models.conditioning import date_embedding_channels, network_input_channels
 from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
 
 from hirad.datasets import get_dataset_and_sampler_inference
