@@ -100,7 +100,7 @@ class AnemoiDataset(DownscalingDataset):
 
         # When True, __getitem__ appends the previous timestep's target field and a 0/1
         # has-predecessor flag, used by temporally-conditioned models. The training/inference
-        # loops detect it via self.provides_prev_target (see load_and_preprocess_batch).
+        # loops detect it via self.provides_prev_target (see hirad.datasets.preprocessing.unpack_batch).
         self.provides_prev_target = provide_prev_target
 
         input_dataset = type.split('_')[-2]
@@ -251,7 +251,7 @@ class AnemoiDataset(DownscalingDataset):
             else:
                 # Non-real target already lives on a regular grid (and was edge-trimmed at open):
                 # reshape the flat spatial axis to (H, W) so static matches the target field,
-                # mirroring _preprocess_hr_target.
+                # mirroring Preprocessor.target_on_grid.
                 self.static_data_normalized = self.static_data_normalized.reshape(
                     *self.static_data_normalized.shape[:-1], *target_shape)
         else:

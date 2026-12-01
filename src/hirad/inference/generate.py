@@ -26,9 +26,9 @@ from hirad.utils.function_utils import get_time_from_range
 from hirad.utils.checkpoint import load_inference_weights
 from hirad.utils.config_checks import check_generation_config
 from hirad.models.conditioning import date_embedding_channels, network_input_channels
-from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
 
 from hirad.datasets import get_dataset_and_sampler_inference
+from hirad.datasets.preprocessing import Preprocessor, dataset_to_device, unpack_batch
 
 from hirad.utils.train_helpers import set_patch_shape
 
@@ -93,12 +93,8 @@ def main(cfg: DictConfig) -> None:
     dataset, sampler = get_dataset_and_sampler_inference(
         dataset_cfg=dataset_cfg, times=times, has_lead_time=has_lead_time
     )
-    dataset.stats_to_torch(device=dist.device, dtype=input_dtype)
-    dataset.interpolator.to(device=dist.device)
     is_real_target = dataset_cfg.get("type").split("_")[-1] == "real"
-    if is_real_target:
-        dataset.regrid_indices_real = dataset.regrid_indices_real.to(dist.device)
-        dataset.regrid_weights_real = dataset.regrid_weights_real.to(dist.device, dtype=input_dtype)      
+    dataset_to_device(dataset, dist.device, input_dtype, is_real_target)
     img_shape = dataset.image_shape()
     img_out_channels = len(dataset.output_channels())
 
@@ -373,22 +369,13 @@ def main(cfg: DictConfig) -> None:
                 step_timings = defaultdict(float)
                 timed_step_count = 0
 
-                #TODO: Isolate static channel loading into the method of generator or reuse training manager static channel loading
-                static_channels = dataset.get_static_data()
-                if static_channels is not None:
-                    static_channels = static_channels[None, ::].flip(-2)
-                    if use_apex_gn:
-                        static_channels = static_channels.to(
-                            dist.device,
-                            dtype=input_dtype,
-                            non_blocking=True,
-                        ).to(memory_format=torch.channels_last)
-                    else:
-                        static_channels = (
-                            static_channels.to(dist.device)
-                            .to(input_dtype)
-                            .contiguous()
-                        )
+                preprocessor = Preprocessor(
+                    dataset, dist.device, input_dtype,
+                    real_target=is_real_target,
+                    channels_last=use_apex_gn,
+                    date_embedding=bool(dataset._n_month_hour_channels),
+                )
+                static_channels = preprocessor.static()
                 times = dataset.time()
                 # Present only on datasets where a valid time can be reached by more
                 # than one (reference_time, step) pair (e.g. forecast datasets with
@@ -423,24 +410,11 @@ def main(cfg: DictConfig) -> None:
                 # t_iter_end is updated at the end of each loop body; the gap between
                 # t_iter_end[i] and the start of body[i+1] equals DataLoader fetch time.
                 t_iter_end = _t()
-                for index, (image_tar, image_lr, *rest) in enumerate(
-                    iter(data_loader)
-                ):
-                    # Datasets expose optional trailing fields in a fixed order (see the anemoi
-                    # datasets' __getitem__): the previous-target pair (prev_target, has_prev) is
-                    # last, then the lead-time label, then the date info. Pop them from the end.
-                    prev_target_raw = None
-                    if getattr(dataset, "provides_prev_target", False):
-                        prev_target_raw = rest[-2]  # GT previous-step target (for teacher-forced history)
-                        rest = rest[:-2]
-                    # Lead-time-conditioned forecast datasets append an integer lead label;
-                    # everything before it is the date info for make_time_grids.
-                    if getattr(dataset, "provides_lead_time", False):
-                        lead_time_label = rest[-1].to(dist.device).contiguous()
-                        date_str = rest[:-1]
-                    else:
-                        lead_time_label = None
-                        date_str = rest
+                for index, batch in enumerate(iter(data_loader)):
+                    batch = unpack_batch(batch, dataset)
+                    lead_time_label = (
+                        batch.lead_time_label.to(dist.device) if batch.lead_time_label is not None else None
+                    )
                     t_iter_start = _t()
                     t_data_load = t_iter_start - t_iter_end
 
@@ -453,26 +427,11 @@ def main(cfg: DictConfig) -> None:
                     if time_index == warmup_steps:
                         start.record()
 
-                    #TODO: Move all the data processing inside the generator and just pass raw data to it. This includes regridding, normalization, date embedding creation, etc.
-                    # Same as with static channel loading, we can reuse some of the code from training manager for this. This will also make it easier to maintain and update the data processing steps in one place.
-                    if is_real_target:
-                        image_tar = regrid_icon_to_rotlatlon(
-                            image_tar.to(dist.device, dtype=input_dtype),
-                            dataset.regrid_indices_real,
-                            dataset.regrid_weights_real,
-                        )
-                        if dataset.trim_edge > 0:
-                            image_tar = image_tar[:, :, dataset.trim_edge:-dataset.trim_edge, dataset.trim_edge:-dataset.trim_edge]
-                        #image_tar = image_tar.flip(-2)  # May be needed
-                    else:
-                        image_tar = image_tar.reshape(*image_tar.shape[:-1], *dataset.image_shape())
-                    image_lr = dataset.interpolator(image_lr.to(dist.device, dtype=input_dtype)).reshape(*image_lr.shape[:-1], *dataset.image_shape()).flip(-2)
-                    image_lr = dataset.normalize_input(image_lr)
-                    if use_apex_gn:
-                        image_lr = image_lr.to(memory_format=torch.channels_last)
-                    date_embedding = None
-                    if dataset._n_month_hour_channels:
-                        date_embedding = dataset.make_time_grids(*date_str, dist.device, dtype=input_dtype)
+                    # The target is written as stored (rows not flipped, physical units); the
+                    # predictions and the baseline are flipped back to this order when written.
+                    image_tar = preprocessor.target_on_grid(batch.target)
+                    image_lr = preprocessor.input(batch.input, cast=False)
+                    date_embedding = preprocessor.date_embedding(batch.date_info)
 
                     random_seed = cfg.generation.get("random_seed", None)+index if cfg.generation.get("randomize", False) and cfg.generation.get("random_seed", None) is not None else None
                     t_preproc_end = _t()
@@ -486,31 +445,20 @@ def main(cfg: DictConfig) -> None:
                         if rollout_reset_hours:
                             cur_hour = int(times[cur_pos].split('-')[1][:2])
                             reset_now = (cur_hour % rollout_reset_hours == 0)
-                        if history_source == "teacher_forced" and prev_target_raw is not None:
-                            # Ground-truth previous target, preprocessed to the model's normalized
-                            # output space exactly like training (regrid/trim/flip/normalize_output).
-                            if is_real_target:
-                                ph = regrid_icon_to_rotlatlon(
-                                    prev_target_raw.to(dist.device, dtype=input_dtype),
-                                    dataset.regrid_indices_real, dataset.regrid_weights_real,
-                                )
-                                if dataset.trim_edge > 0:
-                                    ph = ph[:, :, dataset.trim_edge:-dataset.trim_edge, dataset.trim_edge:-dataset.trim_edge]
-                                ph = ph.flip(-2)
-                            else:
-                                ph = prev_target_raw.to(dist.device, dtype=input_dtype)
-                                ph = ph.reshape(*ph.shape[:-1], *dataset.image_shape()).flip(-2)
-                            prev_hr = dataset.normalize_output(ph)
-                        elif history_source == "rollout" and rollout and prev_out is not None and dataset.previous_index(cur_pos) == prev_pos and not reset_now:
-                            prev_hr = prev_out
+                        if history_source == "teacher_forced" and batch.prev_target is not None:
+                            # Ground-truth previous target, prepared exactly like the training target.
+                            prev_hr = preprocessor.target(batch.prev_target)
                         else:
-                            # First step of a segment/reset period, no-history mode, or zeros source: null token.
-                            prev_hr = torch.zeros(
-                                (1, img_out_channels, *image_lr.shape[-2:]),
-                                device=dist.device, dtype=input_dtype,
-                            )
-                        if use_apex_gn:
-                            prev_hr = prev_hr.to(memory_format=torch.channels_last)
+                            if history_source == "rollout" and rollout and prev_out is not None and dataset.previous_index(cur_pos) == prev_pos and not reset_now:
+                                prev_hr = prev_out
+                            else:
+                                # First step of a segment/reset period, no-history mode, or zeros source: null token.
+                                prev_hr = torch.zeros(
+                                    (1, img_out_channels, *image_lr.shape[-2:]),
+                                    device=dist.device, dtype=input_dtype,
+                                )
+                            if use_apex_gn:
+                                prev_hr = prev_hr.to(memory_format=torch.channels_last)
 
                     t_gen_start = _t()
                     image_out, image_reg, image_out_local = generator.generate(

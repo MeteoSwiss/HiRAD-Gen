@@ -168,7 +168,7 @@ class TestCorrDiffInit:
         assert mgr.fp16 is True
         assert mgr.enable_amp is True
         assert mgr.amp_dtype is torch.float16
-        assert mgr.input_dtype is torch.float32
+        assert mgr.preprocessor.dtype is torch.float32
 
     def test_stores_apex_gn_flag(self):
         mgr = _make_manager_corrdiff(use_apex_gn=True)
@@ -178,9 +178,14 @@ class TestCorrDiffInit:
         mgr = _make_manager_corrdiff(profile_mode=True)
         assert mgr.profile_mode is True
 
-    def test_stores_is_real_target(self):
-        mgr = _make_manager_corrdiff(is_real_target=True)
-        assert mgr.is_real_target is True
+    def test_preprocessor_gets_real_target_and_memory_format(self):
+        mgr = _make_manager_corrdiff(is_real_target=True, use_apex_gn=True)
+        assert mgr.preprocessor.real_target is True
+        assert mgr.preprocessor.channels_last is True
+
+    def test_preprocessor_builds_date_embedding_only_with_month_hour_channels(self):
+        assert _make_manager_corrdiff(n_month_hour_channels=4).preprocessor.with_date_embedding is True
+        assert _make_manager_corrdiff(n_month_hour_channels=0).preprocessor.with_date_embedding is False
 
     def test_stores_patching_and_hr_mean_conditioning_flags(self):
         mgr = _make_manager_corrdiff(use_patching=True, hr_mean_conditioning=True)
@@ -368,7 +373,7 @@ class TestLoadAndPreprocessBatch:
         img_lr = torch.randn(B, C_IN, H * W)
         it = self._make_iterator(img_clean, img_lr)
         mock_regrid = MagicMock(side_effect=lambda x,y,z: x.reshape(*x.shape[:-1], *mgr.img_shape))
-        with patch("hirad.training.training_manager.regrid_icon_to_rotlatlon", mock_regrid):
+        with patch("hirad.datasets.preprocessing.regrid_icon_to_rotlatlon", mock_regrid):
             img_clean_out, *_ = mgr.load_and_preprocess_batch(it)
             # Output should be flipped along height and reshaped to (B, C, H, W)
             assert img_clean_out.shape == (B, C_OUT, H, W)
@@ -385,7 +390,7 @@ class TestLoadAndPreprocessBatch:
         img_lr = torch.randn(B, C_IN, H * W )
         it = self._make_iterator(img_clean, img_lr)
         mock_regrid = MagicMock(side_effect=lambda x,y,z: x.reshape(*x.shape[:-1], *(H+2*trim, W+2*trim)))
-        with patch("hirad.training.training_manager.regrid_icon_to_rotlatlon", mock_regrid):
+        with patch("hirad.datasets.preprocessing.regrid_icon_to_rotlatlon", mock_regrid):
             img_clean_out, *_ = mgr.load_and_preprocess_batch(it)
             # Output should be trimmed by 'trim' pixels on each side, flipped, and reshaped to (B, C, H, W)
             assert img_clean_out.shape == (B, C_OUT, H, W)
@@ -428,7 +433,7 @@ class TestLoadAndPreprocessBatch:
         ds = _make_mock_dataset()
         mgr = _make_manager_corrdiff(dataset=ds, is_real_target=True)
         mock_regrid = MagicMock(side_effect=lambda x,y,z: x.reshape(*x.shape[:-1], *mgr.img_shape))
-        with patch("hirad.training.training_manager.regrid_icon_to_rotlatlon", mock_regrid):
+        with patch("hirad.datasets.preprocessing.regrid_icon_to_rotlatlon", mock_regrid):
             it = self._make_iterator(
                 torch.randn(B, C_OUT, H * W), torch.randn(B, C_IN, H * W)
             )

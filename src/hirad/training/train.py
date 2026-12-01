@@ -29,10 +29,10 @@ from hirad.utils.patching import RandomPatching2D
 from hirad.utils.function_utils import get_time_from_range
 from hirad.utils.inference_utils import save_results_as_torch
 from hirad.utils.env_info import get_env_info, flatten_dict
-from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
 from hirad.models import UNet, EDMPrecondSuperResolution
 from hirad.losses import ResidualLoss, RegressionLoss
 from hirad.datasets import init_train_valid_datasets_from_config, get_dataset_and_sampler_inference
+from hirad.datasets.preprocessing import dataset_to_device
 from hirad.inference import Generator
 from hirad.training.training_manager import TrainingManagerCorrDiff
 
@@ -160,14 +160,8 @@ def main(cfg: DictConfig) -> None:
     logger0.info(f"Output channels: {dataset.output_channels()}")
     logger0.info(f"Static channels: {dataset.static_channels()}")
 
-    # convert dataset stats to torch tensors on the correct device for later use in normalization and denormalization
-    dataset.stats_to_torch(device=dist.device, dtype=input_dtype)
-    # convert dataset stats to torch tensors on the correct device for later use in loss normalization and denormalization
-    dataset.interpolator.to(device=dist.device)
-    # convert regridding weights and indices to torch tensors on the correct device if real target dataset is used
-    if is_real_target:
-        dataset.regrid_indices_real = dataset.regrid_indices_real.to(dist.device)
-        dataset.regrid_weights_real = dataset.regrid_weights_real.to(dist.device, dtype=input_dtype)
+    # Normalization statistics, interpolation and regridding weights on the device
+    dataset_to_device(dataset, dist.device, input_dtype, is_real_target)
 
     # Parse the patch shape
     if cfg.model.name == "patched_diffusion":

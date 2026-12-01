@@ -128,7 +128,7 @@ class AnemoiForecastDataset(AnemoiDataset):
         )
         # When True, __getitem__ appends an integer lead-time label (lead hours) used by
         # lead-time-conditioned models. The training/inference loops detect it via this
-        # attribute (see TrainingManagerCorrDiff.load_and_preprocess_batch).
+        # attribute (see hirad.datasets.preprocessing.unpack_batch).
         self.provides_lead_time = provide_lead_time
         self.provides_prev_target = provide_prev_target
 
@@ -276,7 +276,7 @@ class AnemoiForecastDataset(AnemoiDataset):
 
         # Optional trailing fields, in a fixed order: lead-time label first, then the
         # previous-target pair (prev_target, has_prev). The loop pops them from the end in
-        # reverse (see TrainingManagerCorrDiff.load_and_preprocess_batch).
+        # reverse (see hirad.datasets.preprocessing.unpack_batch).
         extras = []
         if self.provides_lead_time:
             lead_hours = int(round(self._input_dataset.steps[step_idx] / np.timedelta64(1, 'h')))

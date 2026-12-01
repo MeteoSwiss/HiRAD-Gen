@@ -2,7 +2,6 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 import random
 import torch
-import numpy as np
 import mlflow
 import os
 import json
@@ -11,7 +10,7 @@ from hirad.distributed import DistributedManager
 from hirad.utils.console import PythonLogger
 from hirad.datasets import DownscalingDataset
 from hirad.models import UNet, EDMPrecondSuperResolution
-from hirad.utils.dataset_utils import regrid_icon_to_rotlatlon
+from hirad.datasets.preprocessing import Preprocessor, unpack_batch
 from hirad.utils.checkpoint import load_inference_weights
 from hirad.models.conditioning import PREVIOUS_HR, block_offset, conditioning_blocks
 
@@ -83,9 +82,7 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
                 ):
         super().__init__(dist, logger)
         self.dataset = dataset
-        self.input_dtype = input_dtype
         self.img_shape = img_shape
-        self.is_real_target = is_real_target
         self.n_month_hour_channels = n_month_hour_channels
         self.fp16 = fp16
         self.songunet_checkpoint_level = songunet_checkpoint_level
@@ -97,102 +94,27 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
         self.hr_mean_conditioning = hr_mean_conditioning
         self.prev_hr_conditioning = prev_hr_conditioning
         self.logging_method = logging_method
-
-
-    def _preprocess_hr_target(self, img):
-        """Regrid/reshape, trim, flip and output-normalize a high-res target field, on device.
-        Same pipeline for the clean target and the previous-step history field."""
-        if self.is_real_target:
-            img = regrid_icon_to_rotlatlon(
-                img.to(self.dist.device, dtype=self.input_dtype),
-                self.dataset.regrid_indices_real,
-                self.dataset.regrid_weights_real,
-            )
-            if self.dataset.trim_edge > 0:
-                img = img[:, :, self.dataset.trim_edge:-self.dataset.trim_edge,
-                                self.dataset.trim_edge:-self.dataset.trim_edge]
-            img = img.flip(-2)
-        else:
-            img = img.to(self.dist.device, dtype=self.input_dtype)
-            img = img.reshape(*img.shape[:-1], *self.img_shape).flip(-2)
-        return self.dataset.normalize_output(img)
+        self.preprocessor = Preprocessor(
+            dataset, dist.device, input_dtype,
+            real_target=is_real_target,
+            channels_last=use_apex_gn,
+            date_embedding=n_month_hour_channels > 0,
+        )
 
     def load_and_preprocess_batch(self, dataset_iterator):
-        """Load a batch from the iterator and preprocess it (interpolate, normalize, move to device)."""
-        img_clean, img_lr, *rest = next(dataset_iterator)
-        # Datasets expose optional trailing fields in a fixed order (see the anemoi datasets'
-        # __getitem__): the previous-target pair (prev_target, has_prev) is always last, then an
-        # integer lead-step label, then the date info for make_time_grids (a date string for
-        # anemoi, or hour+month for era5). Pop them from the end in reverse; whatever remains is
-        # the date info, passed through unchanged.
-        prev_target = None
-        has_prev = None
-        if getattr(self.dataset, "provides_prev_target", False):
-            has_prev = rest[-1].to(self.dist.device)
-            prev_target = rest[-2]
-            rest = rest[:-2]
-        lead_time_label = None
-        if getattr(self.dataset, "provides_lead_time", False):
-            lead_time_label = rest[-1].to(self.dist.device)
-            rest = rest[:-1]
-        date_str = rest
-
-        # Interpolate and normalize low-res input
-        img_lr = self.dataset.interpolator(
-            img_lr.to(self.dist.device, dtype=self.input_dtype)
-        ).reshape(*img_lr.shape[:-1], *self.img_shape).flip(-2)
-        img_lr = self.dataset.normalize_input(img_lr)
-
-        # Process high-res target (and the previous-step history field the same way)
-        img_clean = self._preprocess_hr_target(img_clean)
-        prev_hr = self._preprocess_hr_target(prev_target) if prev_target is not None else None
-
-        # Date embedding
-        date_embedding = None
-        if self.n_month_hour_channels > 0:
-            date_embedding = self.dataset.make_time_grids(*date_str, self.dist.device, dtype=self.input_dtype)
-
-        # Memory format
-        if self.use_apex_gn:
-            img_clean = img_clean.to(self.dist.device, dtype=self.input_dtype, non_blocking=True).to(
-                memory_format=torch.channels_last
-            )
-            img_lr = img_lr.to(self.dist.device, dtype=self.input_dtype, non_blocking=True).to(
-                memory_format=torch.channels_last
-            )
-            if prev_hr is not None:
-                prev_hr = prev_hr.to(self.dist.device, dtype=self.input_dtype, non_blocking=True).to(
-                    memory_format=torch.channels_last
-                )
-        else:
-            img_clean = img_clean.to(self.dist.device).to(self.input_dtype).contiguous()
-            img_lr = img_lr.to(self.dist.device).to(self.input_dtype).contiguous()
-            if prev_hr is not None:
-                prev_hr = prev_hr.to(self.dist.device).to(self.input_dtype).contiguous()
-
+        """Load a batch from the iterator and prepare it on the device (see Preprocessor)."""
+        batch = unpack_batch(next(dataset_iterator), self.dataset)
+        img_lr = self.preprocessor.input(batch.input)
+        img_clean = self.preprocessor.target(batch.target)
+        prev_hr = self.preprocessor.target(batch.prev_target) if batch.prev_target is not None else None
+        date_embedding = self.preprocessor.date_embedding(batch.date_info)
+        lead_time_label = batch.lead_time_label.to(self.dist.device) if batch.lead_time_label is not None else None
+        has_prev = batch.has_prev.to(self.dist.device) if batch.has_prev is not None else None
         return img_clean, img_lr, date_embedding, lead_time_label, prev_hr, has_prev
 
     def get_static_data(self):
-        """Get static data from the dataset, preprocess it and move to device."""
-        static_channels = self.dataset.get_static_data()
-        if static_channels is not None:
-            if isinstance(static_channels, np.ndarray):
-                static_channels = torch.from_numpy(static_channels)
-
-            static_channels = static_channels[None, ::].flip(-2)
-            if self.use_apex_gn:
-                static_channels = static_channels.to(
-                    self.dist.device,
-                    dtype=self.input_dtype,
-                    non_blocking=True,
-                ).to(memory_format=torch.channels_last)
-            else:
-                static_channels = (
-                    static_channels.to(self.dist.device)
-                    .to(self.input_dtype)
-                    .contiguous()
-                )
-        return static_channels
+        """Static fields on the device as the networks see them (see Preprocessor.static)."""
+        return self.preprocessor.static()
 
 
     def create_model(self, cfg_model_name: str, cfg_model_args: dict):
