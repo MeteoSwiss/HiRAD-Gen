@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import glob
+import json
 import os
 import re
 from pathlib import Path
@@ -505,3 +506,30 @@ def load_inference_weights(
         match_group_norm_layout(torch.load(file_name, map_location=device), model)
     )
     checkpoint_logging.success(f"Loaded model state dictionary {file_name} to device {device}")
+
+
+def read_model_args(path: str) -> Dict[str, Any]:
+    """The constructor arguments a trained model was built with (``model_args.json`` in its
+    checkpoint directory ``path``)."""
+    file_name = os.path.join(path, "model_args.json")
+    if not os.path.isfile(file_name):
+        raise FileNotFoundError(f"Missing config file at '{file_name}'.")
+    with open(file_name, "r") as f:
+        return json.load(f)
+
+
+def load_trained_model(
+    model_class: type,
+    path: str,
+    model_args: Dict[str, Any],
+    device: Union[str, torch.device],
+) -> torch.nn.Module:
+    """``model_class(**model_args)`` with the trained weights of the checkpoint directory ``path``
+    (see ``load_inference_weights``), in eval mode on ``device``; channels_last when it uses apex
+    GroupNorm (``model_args["use_apex_gn"]``)."""
+    model = model_class(**model_args)
+    load_inference_weights(path, model, device)
+    model = model.eval().to(device)
+    if model_args.get("use_apex_gn", False):
+        model = model.to(memory_format=torch.channels_last)
+    return model

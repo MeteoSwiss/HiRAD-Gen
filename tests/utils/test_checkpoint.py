@@ -9,7 +9,9 @@ from hirad.utils.checkpoint import (
     load_checkpoint,
     load_inference_weights,
     load_model_weights_partial,
+    load_trained_model,
     match_group_norm_layout,
+    read_model_args,
     save_checkpoint,
 )
 
@@ -553,3 +555,43 @@ class TestWarmStartInputGrowth:
         model.prev_hr_channels, model.prev_hr_insert_offset = 3, 4
         load_model_weights_partial(str(tmp_path), model)
         assert torch.equal(model.conv.weight.detach(), w0)
+
+
+############################################################################
+#                read_model_args / load_trained_model                       #
+############################################################################
+
+
+class _ConvModel(torch.nn.Module):
+    """Built from model_args like the networks; its conv weight shows the memory format."""
+
+    def __init__(self, channels=2, use_apex_gn=False):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(channels, channels, 3)
+        self.use_apex_gn = use_apex_gn
+
+
+class TestReadModelArgs:
+    def test_reads_model_args_json(self, tmp_path):
+        (tmp_path / "model_args.json").write_text('{"channels": 3, "use_apex_gn": true}')
+        assert read_model_args(str(tmp_path)) == {"channels": 3, "use_apex_gn": True}
+
+    def test_missing_file_is_named(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match=r"Missing config file at '.*model_args\.json'"):
+            read_model_args(str(tmp_path))
+
+
+class TestLoadTrainedModel:
+    @pytest.mark.parametrize("use_apex_gn", [False, True])
+    def test_trained_weights_in_eval_mode_and_memory_format(self, tmp_path, use_apex_gn):
+        trained = _ConvModel()
+        save_checkpoint(str(tmp_path), model=trained, epoch=0)
+        model = load_trained_model(_ConvModel, str(tmp_path), {"channels": 2, "use_apex_gn": use_apex_gn}, "cpu")
+        assert isinstance(model, _ConvModel) and model.use_apex_gn is use_apex_gn
+        assert not model.training
+        assert torch.equal(model.conv.weight, trained.conv.weight)
+        assert model.conv.weight.is_contiguous(memory_format=torch.channels_last) is use_apex_gn
+
+    def test_without_model_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match=r"No model file _ConvModel\.0\.\*\.pt"):
+            load_trained_model(_ConvModel, str(tmp_path), {}, "cpu")

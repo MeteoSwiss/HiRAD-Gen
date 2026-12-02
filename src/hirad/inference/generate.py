@@ -1,6 +1,4 @@
 import hydra
-import os
-import json
 import time
 import traceback
 from collections import defaultdict
@@ -23,7 +21,7 @@ from hirad.utils.inference_utils import (
     validate_tp_not_pre_accumulated,
 )
 from hirad.utils.function_utils import get_time_from_range
-from hirad.utils.checkpoint import load_inference_weights
+from hirad.utils.checkpoint import load_trained_model, read_model_args
 from hirad.utils.config_checks import check_generation_config
 from hirad.models.conditioning import date_embedding_channels, network_input_channels
 
@@ -128,17 +126,17 @@ def main(cfg: DictConfig) -> None:
     patch_shape = (patch_shape_y, patch_shape_x)
     use_patching, img_shape, patch_shape = set_patch_shape(img_shape, patch_shape)
 
-    # The config and dataset must match how the checkpoints were trained; checked before any
-    # weights are loaded (a missing model_args.json is reported when its model is loaded).
-    checkpoints, expected_channels = {}, {}
+    # The constructor arguments (model_args.json) of the checkpoints to load. The config and dataset
+    # must match how the checkpoints were trained; checked before any weights are loaded.
+    checkpoint_paths = {}
+    if load_net_reg:
+        checkpoint_paths["regression"] = cfg.generation.io.reg_ckpt_path
+    if load_net_res:
+        checkpoint_paths["diffusion"] = cfg.generation.io.res_ckpt_path
+    checkpoints = {name: read_model_args(path) for name, path in checkpoint_paths.items()}
+    expected_channels = {}
     n_date = date_embedding_channels(dataset_cfg.get("n_month_hour_channels") or 0)
-    for name, load, path_key in (("regression", load_net_reg, "reg_ckpt_path"),
-                                 ("diffusion", load_net_res, "res_ckpt_path")):
-        args_path = os.path.join(cfg.generation.io[path_key], "model_args.json") if load else None
-        if args_path is None or not os.path.isfile(args_path):
-            continue
-        with open(args_path, "r") as f:
-            checkpoints[name] = json.load(f)
+    for name in checkpoints:
         diffusion = name == "diffusion"
         expected_channels[name] = network_input_channels(
             len(dataset.input_channels()), len(dataset.static_channels()), img_out_channels, n_date,
@@ -161,73 +159,27 @@ def main(cfg: DictConfig) -> None:
     # GroupNorm implementation; None keeps the one recorded in each checkpoint's model_args.json.
     # Checkpoints load into either implementation (see match_group_norm_layout).
     gn_override = cfg.generation.perf.get("use_apex_gn", None)
-    use_apex_gn = True if gn_override is None else bool(gn_override)
-    # Load diffusion network, move to device, change precision
-    if load_net_res:
-        res_ckpt_path = cfg.generation.io.res_ckpt_path
-        logger0.info(f'Loading correction network from "{res_ckpt_path}"...')
-
-        diffusion_model_args_path = os.path.join(res_ckpt_path, 'model_args.json')
-        if not os.path.isfile(diffusion_model_args_path):
-            raise FileNotFoundError(f"Missing config file at '{diffusion_model_args_path}'.")
-        with open(diffusion_model_args_path, 'r') as f:
-            diffusion_model_args = json.load(f)
-        # Disable AMP for inference (even if model is trained with AMP)
-        if "amp_mode" in diffusion_model_args:
-            diffusion_model_args["amp_mode"] = False
+    # Load the networks on the device (diffusion first: building a network draws its initial
+    # weights from the global random generator).
+    nets, apex_gn = {}, {}
+    for name, model_class, label in (("diffusion", EDMPrecondSuperResolution, "correction"),
+                                     ("regression", UNet, "regression")):
+        if name not in checkpoints:
+            continue
+        logger0.info(f'Loading {label} network from "{checkpoint_paths[name]}"...')
+        model_args = dict(checkpoints[name])
+        if "amp_mode" in model_args:
+            model_args["amp_mode"] = False  # no AMP in inference, even if the model was trained with it
         if gn_override is not None:
-            diffusion_model_args["use_apex_gn"] = bool(gn_override)
-        use_apex_gn = diffusion_model_args.get("use_apex_gn", False)
-
-        net_res = EDMPrecondSuperResolution(**diffusion_model_args)
-
-        load_inference_weights(
-            path=res_ckpt_path,
-            model=net_res,
-            device=dist.device
-        )
-        
-        net_res = net_res.eval().to(device)
-        if use_apex_gn:
-            net_res = net_res.to(memory_format=torch.channels_last)
+            model_args["use_apex_gn"] = bool(gn_override)
+        apex_gn[name] = model_args.get("use_apex_gn", False)
+        nets[name] = load_trained_model(model_class, checkpoint_paths[name], model_args, device)
         if cfg.generation.perf.force_fp16:
-            net_res.use_fp16 = True
-    else:
-        net_res = None
-
-    # load regression network, move to device, change precision
-    if load_net_reg:
-        reg_ckpt_path = cfg.generation.io.reg_ckpt_path
-        logger0.info(f'Loading regression network from "{reg_ckpt_path}"...')
-
-
-        regression_model_args_path = os.path.join(reg_ckpt_path, 'model_args.json')
-        if not os.path.isfile(regression_model_args_path):
-            raise FileNotFoundError(f"Missing config file at '{regression_model_args_path}'.")
-        with open(regression_model_args_path, 'r') as f:
-            regression_model_args = json.load(f)
-        # Disable AMP for inference (even if model is trained with AMP)
-        if "amp_mode" in regression_model_args:
-            regression_model_args["amp_mode"] = False
-        if gn_override is not None:
-            regression_model_args["use_apex_gn"] = bool(gn_override)
-        use_apex_gn_reg = regression_model_args.get("use_apex_gn", False)
-
-        net_reg = UNet(**regression_model_args)
-
-        load_inference_weights(
-            path=reg_ckpt_path,
-            model=net_reg,
-            device=dist.device
-        )
-        
-        net_reg = net_reg.eval().to(device)
-        if use_apex_gn_reg:
-            net_reg = net_reg.to(memory_format=torch.channels_last)
-        if cfg.generation.perf.force_fp16:
-            net_reg.use_fp16 = True
-    else:
-        net_reg = None
+            nets[name].use_fp16 = True
+    net_res, net_reg = nets.get("diffusion"), nets.get("regression")
+    # The inputs take the networks' memory format (channels_last with apex GroupNorm): the
+    # diffusion network's when it runs, else the regression network's.
+    use_apex_gn = apex_gn["diffusion"] if "diffusion" in apex_gn else apex_gn["regression"]
 
     # Reset since we are using a different mode.
     if cfg.generation.perf.use_torch_compile:
@@ -608,8 +560,6 @@ def main(cfg: DictConfig) -> None:
                         writer_threads.remove(thread)
                     writer_executor.shutdown()
 
-    if dist.rank == 0:
-        f.close()
     logger0.info("Generation Completed.")
 
 

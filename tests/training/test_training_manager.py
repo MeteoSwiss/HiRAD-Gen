@@ -682,7 +682,7 @@ class TestLoadRegressionModel:
         with pytest.raises(FileNotFoundError, match="model_args.json"):
             mgr.load_regression_model(str(ckpt_dir))
 
-    @patch("hirad.training.training_manager.load_inference_weights")
+    @patch("hirad.utils.checkpoint.load_inference_weights")
     @patch("hirad.training.training_manager.UNet")
     def test_loads_and_returns_model(self, MockUNet, mock_load_ckpt, tmp_path):
         """Should load model_args.json and return a UNet in eval mode."""
@@ -710,7 +710,7 @@ class TestLoadRegressionModel:
         mock_model.requires_grad_.assert_called_once_with(False)
         assert result is mock_model
 
-    @patch("hirad.training.training_manager.load_inference_weights")
+    @patch("hirad.utils.checkpoint.load_inference_weights")
     @patch("hirad.training.training_manager.UNet")
     def test_passes_apex_and_profile_and_amp_flags(self, MockUNet, mock_load_ckpt, tmp_path):
         """UNet should receive use_apex_gn, profile_mode, and amp_mode."""
@@ -734,7 +734,7 @@ class TestLoadRegressionModel:
         assert call_kwargs["profile_mode"] is True
         assert call_kwargs["amp_mode"] is True
 
-    @patch("hirad.training.training_manager.load_inference_weights")
+    @patch("hirad.utils.checkpoint.load_inference_weights")
     @patch("hirad.training.training_manager.UNet")
     def test_apex_gn_sets_channels_last(self, MockUNet, mock_load_ckpt, tmp_path):
         """With use_apex_gn, model.to(memory_format=channels_last) should be called."""

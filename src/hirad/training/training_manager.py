@@ -4,14 +4,13 @@ import random
 import torch
 import mlflow
 import os
-import json
 
 from hirad.distributed import DistributedManager
 from hirad.utils.console import PythonLogger
 from hirad.datasets import DownscalingDataset
 from hirad.models import UNet, EDMPrecondSuperResolution
 from hirad.datasets.preprocessing import Preprocessor, unpack_batch
-from hirad.utils.checkpoint import load_inference_weights
+from hirad.utils.checkpoint import load_trained_model, read_model_args
 from hirad.models.conditioning import PREVIOUS_HR, block_offset, conditioning_blocks
 
 VALIDATION_SEED = 0
@@ -186,29 +185,16 @@ class TrainingManagerCorrDiff(TrainingManagerBase):
             )
         #TODO make regression model loading more robust (model type is both in rergession_checkpoint_path and regression_name)
         #TODO add the option to choose epoch to load from / regression_checkpoint_path is now a folder
-        regression_model_args_path = os.path.join(regression_checkpoint_path, 'model_args.json')
-        if not os.path.isfile(regression_model_args_path):
-            raise FileNotFoundError(f"Missing config file at '{regression_model_args_path}'.")
-
-        with open(regression_model_args_path, 'r') as f:
-            regression_model_args = json.load(f)
-
+        regression_model_args = read_model_args(regression_checkpoint_path)
+        # The frozen regression model runs like the model being trained.
         regression_model_args.update({
             "use_apex_gn": self.use_apex_gn,
             "profile_mode": self.profile_mode,
             "amp_mode": self.enable_amp,
         })
-
-        regression_net = UNet(**regression_model_args)
-
-        load_inference_weights(
-            path=regression_checkpoint_path,
-            model=regression_net,
-            device=self.dist.device
-        )
-        regression_net.eval().requires_grad_(False).to(self.dist.device)
-        if self.use_apex_gn:
-            regression_net.to(memory_format=torch.channels_last)
+        regression_net = load_trained_model(
+            UNet, regression_checkpoint_path, regression_model_args, self.dist.device
+        ).requires_grad_(False)
         self.logger.success("Loaded the pre-trained regression model")
 
         return regression_net
