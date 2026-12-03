@@ -44,8 +44,8 @@ perf:
     # this will make the first time stamp generation very slow due to compilation overheads
     # but will significantly speed up subsequent inference runs
   num_writer_workers: 8
-    # number of workers to use for writing file
-    # To support multiple workers a threadsafe version of the netCDF library must be used
+    # Threads writing the results, one time step each (the torch files through one writer
+    # process); generation waits while this many time steps are still being written.
 
 io:
   res_ckpt_path: /capstor/store/cscs/pasc/c38/model_checkpoints/era_cosmo/diffusion/

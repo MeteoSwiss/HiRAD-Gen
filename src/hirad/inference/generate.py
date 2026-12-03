@@ -10,7 +10,8 @@ import contextlib
 
 from hirad.distributed import DistributedManager
 from hirad.utils.console import PythonLogger, RankZeroLoggingWrapper
-from concurrent.futures import ThreadPoolExecutor
+import multiprocessing
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 
 from hirad.models import EDMPrecondSuperResolution, UNet
 from hirad.inference import Generator
@@ -251,8 +252,15 @@ def main(cfg: DictConfig) -> None:
                 )
                 time_index = -1
                 if dist.rank == 0:
-                    writer_executor = ThreadPoolExecutor(
-                        max_workers=cfg.generation.perf.num_writer_workers
+                    num_writer_workers = cfg.generation.perf.num_writer_workers
+                    writer_executor = ThreadPoolExecutor(max_workers=num_writer_workers)
+                    # The torch files are written by a separate process: torch.save holds the
+                    # GIL for its whole write (seconds per time step for a large ensemble), so in
+                    # a writer thread it stalls generation. Spawned, as this process uses CUDA
+                    # and threads.
+                    torch_writer = (
+                        ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+                        if output_format in ('torch', 'both') else None
                     )
                     writer_threads = []
                     # tp (precip) is only predicted/stored per-step (the 1h increment); GRIB/
@@ -483,6 +491,11 @@ def main(cfg: DictConfig) -> None:
 
                     t_write_start = _t()
                     if dist.rank == 0:
+                        # At most num_writer_workers time steps in writing: generation faster
+                        # than the writers waits here instead of piling results up in memory.
+                        pending_writes = [f for f in writer_threads if not f.done()]
+                        if len(pending_writes) >= num_writer_workers:
+                            wait(pending_writes, return_when=FIRST_COMPLETED)
                         writer_future = writer_executor.submit(
                             save_results,
                             output_path,
@@ -495,6 +508,7 @@ def main(cfg: DictConfig) -> None:
                             base_time=base_times[sampler[time_index]] if base_times is not None else None,
                             output_format=output_format,
                             grib_template_path=grib_template_path,
+                            torch_writer=torch_writer,
                         )
                         writer_future.add_done_callback(lambda f: _log_writer_exception(logger, f))
                         writer_threads.append(writer_future)
@@ -564,6 +578,8 @@ def main(cfg: DictConfig) -> None:
                         thread.result()
                         writer_threads.remove(thread)
                     writer_executor.shutdown()
+                    if torch_writer is not None:
+                        torch_writer.shutdown()
 
     logger0.info("Generation Completed.")
 

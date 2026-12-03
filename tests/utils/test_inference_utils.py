@@ -1,5 +1,8 @@
 import pytest
+import multiprocessing
 import os
+import zipfile
+from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import torch
 from unittest.mock import MagicMock, patch
@@ -494,6 +497,37 @@ class TestSaveResultsAsTorch:
         assert torch.equal(loaded_0, t1)
         assert torch.equal(loaded_1, t2)
 
+    def test_numpy_arrays_round_trip(self, tmp_path):
+        # Generation saves numpy arrays: float64 predictions and baseline, float32 target.
+        rng = np.random.default_rng(0)
+        pred = rng.normal(size=(2, 4, 8, 8))
+        target = rng.normal(size=(4, 8, 8)).astype(np.float32)
+        baseline = rng.normal(size=(3, 8, 8))
+        mean = rng.normal(size=(4, 8, 8)).astype(np.float32)
+
+        save_results_as_torch(str(tmp_path), "t0", target, pred, baseline, mean)
+
+        for name, expected in [("predictions", pred), ("target", target), ("baseline", baseline),
+                               ("regression-prediction", mean)]:
+            loaded = torch.load(tmp_path / f"t0-{name}", weights_only=False)
+            assert isinstance(loaded, np.ndarray)
+            assert loaded.dtype == expected.dtype
+            np.testing.assert_array_equal(loaded, expected)
+
+    def test_pickle_protocol_4_for_numpy_arrays_only(self, tmp_path):
+        # Tensors keep torch's default protocol, which torch.load(weights_only=True) reads.
+        array, tensor = np.zeros((2, 3)), torch.zeros(2, 3)
+        save_results_as_torch(str(tmp_path), "t0", array, array, tensor, None)
+
+        def protocol(name):
+            with zipfile.ZipFile(tmp_path / f"t0-{name}") as archive:
+                pickled = archive.read(f"t0-{name}/data.pkl")
+            assert pickled[0] == 0x80  # PROTO
+            return pickled[1]
+
+        assert protocol("predictions") == 4
+        assert protocol("baseline") == torch.serialization.DEFAULT_PROTOCOL
+
 
 ############################################################################
 #                               save_results                               #
@@ -564,6 +598,25 @@ class TestSaveResults:
             )
         mock_save_grib.assert_not_called()
         mock_save_torch.assert_called_once()
+
+    def test_torch_writer_process_writes_identical_files(self, tmp_path):
+        # The torch files written by a spawned process, as in generation, are byte-identical to
+        # those written in place, and written when save_results returns.
+        rng = np.random.default_rng(0)
+        pred, target = rng.normal(size=(2, 4, 8, 8)), rng.normal(size=(4, 8, 8)).astype(np.float32)
+        baseline, mean = rng.normal(size=(3, 8, 8)), rng.normal(size=(4, 8, 8)).astype(np.float32)
+        args = ("20230115-0300", MagicMock(), pred, target, baseline, mean)
+
+        save_results(str(tmp_path / "in_place"), *args, output_format="torch")
+        with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as writer:
+            save_results(str(tmp_path / "process"), *args, output_format="torch", torch_writer=writer)
+
+        names = sorted(os.listdir(tmp_path / "in_place" / "20230115-0300"))
+        assert names == sorted(os.listdir(tmp_path / "process" / "20230115-0300"))
+        assert len(names) == 4
+        for name in names:
+            in_place = (tmp_path / "in_place" / "20230115-0300" / name).read_bytes()
+            assert (tmp_path / "process" / "20230115-0300" / name).read_bytes() == in_place
 
 
 ############################################################################

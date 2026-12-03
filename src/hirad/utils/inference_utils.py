@@ -338,7 +338,13 @@ def _result_dirs(output_path, time_step, base_time=None, grib_output_path=None):
     return torch_savedir, grib_pred_savedir, grib_regression_pred_savedir, grib_ensemble_mean_savedir, grib_baseline_savedir
 
 
-def save_results(output_path, time_step, dataset, image_pred, image_hr, image_lr, mean_pred, base_time=None, output_format='torch', grib_template_path=''):
+def save_results(output_path, time_step, dataset, image_pred, image_hr, image_lr, mean_pred, base_time=None, output_format='torch', grib_template_path='', torch_writer=None):
+    """Write one time step's results in ``output_format``.
+
+    ``torch_writer``, a ``concurrent.futures`` executor, writes the torch files while the GRIB
+    files are written here; generation passes a process pool, because ``torch.save`` holds the
+    GIL for its whole write. None writes them here.
+    """
     # output_format is validated once at config-read time in generate.py's main(),
     # before this runs (repeatedly, per step) on the writer thread pool.
     torch_savedir, grib_pred_savedir, grib_regression_pred_savedir, grib_ensemble_mean_savedir, grib_baseline_savedir = _result_dirs(output_path, time_step, base_time)
@@ -346,22 +352,41 @@ def save_results(output_path, time_step, dataset, image_pred, image_hr, image_lr
     target = image_hr
     prediction_ensemble = image_pred
     baseline = image_lr
+    torch_written = None
     if output_format in ('torch', 'both'):
         os.makedirs(torch_savedir, exist_ok=True)
-        save_results_as_torch(torch_savedir, time_step, target, prediction_ensemble, baseline, mean_pred)
+        torch_args = (torch_savedir, time_step, target, prediction_ensemble, baseline, mean_pred)
+        if torch_writer is None:
+            save_results_as_torch(*torch_args)
+        else:
+            torch_written = torch_writer.submit(save_results_as_torch, *torch_args)
     if output_format in ('grib', 'both'):
         if grib_template_path == '':
             raise ValueError("grib_template_path must be provided when output_format is 'grib' or 'both'")
         # save_results_as_grib makes each of its savedirs itself (only when truthy), so no
         # need to os.makedirs them here too.
         save_results_as_grib(grib_pred_savedir, grib_regression_pred_savedir, grib_ensemble_mean_savedir, grib_baseline_savedir, time_step, target, prediction_ensemble, baseline, mean_pred, dataset, grib_template_path, base_time)
+    if torch_written is not None:
+        torch_written.result()
+
+
+# Pickle protocol of the numpy arrays in the torch result files (generation writes numpy arrays).
+# torch.save's default, 2, stores an array's bytes as latin-1 text encoded in UTF-8: files ~1.4x
+# the data size, slow to write and read. Tensors keep the default: their data is stored outside
+# the pickle, and torch.load(weights_only=True) rejects protocol 4.
+NUMPY_PICKLE_PROTOCOL = 4
+
 
 def save_results_as_torch(output_path, time_step, target, prediction_ensemble, baseline, mean_pred):
+    def save(data, name):
+        protocol = NUMPY_PICKLE_PROTOCOL if isinstance(data, np.ndarray) else torch.serialization.DEFAULT_PROTOCOL
+        torch.save(data, os.path.join(output_path, f'{time_step}-{name}'), pickle_protocol=protocol)
+
     if mean_pred is not None:
-        torch.save(mean_pred, os.path.join(output_path, f'{time_step}-regression-prediction'))
-    torch.save(target, os.path.join(output_path, f'{time_step}-target'))
-    torch.save(prediction_ensemble, os.path.join(output_path, f'{time_step}-predictions'))
-    torch.save(baseline, os.path.join(output_path, f'{time_step}-baseline'))
+        save(mean_pred, 'regression-prediction')
+    save(target, 'target')
+    save(prediction_ensemble, 'predictions')
+    save(baseline, 'baseline')
 
 
 def load_results_as_torch(output_path, time_step, base_time=None):
