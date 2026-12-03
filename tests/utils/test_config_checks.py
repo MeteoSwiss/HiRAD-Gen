@@ -60,10 +60,11 @@ class TestTrainingChecks:
 
 
 def _check_generation(generation=None, provides_lead_time=False, provides_prev_target=False,
-                      checkpoints=None, expected=None):
+                      checkpoints=None, expected=None, data_differences=None):
     return check_generation_config(generation or {}, provides_lead_time=provides_lead_time,
                                    provides_prev_target=provides_prev_target,
-                                   checkpoints=checkpoints, expected_input_channels=expected)
+                                   checkpoints=checkpoints, expected_input_channels=expected,
+                                   data_differences=data_differences)
 
 
 class TestGenerationChecks:
@@ -91,3 +92,13 @@ class TestGenerationChecks:
     def test_rollout_without_history(self):  # 10
         with pytest.raises(ValueError, match="rollout is True but generation.prev_hr_conditioning is False"):
             _check_generation({"rollout": True})
+
+    def test_checkpoint_trained_on_other_data(self):  # 11
+        differences = {"regression": [], "diffusion": ["output_mean of tp: trained with -3.92, given -3.81"]}
+        with pytest.raises(ValueError, match="the diffusion checkpoint was trained on other data: output_mean of tp"):
+            _check_generation(data_differences=differences)
+        assert _check_generation(data_differences={"regression": [], "diffusion": []}) == []
+
+    def test_checkpoint_without_data_spec_is_reported(self):
+        [warning] = _check_generation(data_differences={"regression": None})
+        assert "regression checkpoint has no data_spec.json" in warning

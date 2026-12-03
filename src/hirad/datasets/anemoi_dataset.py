@@ -133,6 +133,11 @@ class AnemoiDataset(DownscalingDataset):
             self.lat_lon_real = torch.load("/capstor/store/cscs/pasc/c38/real_grid_info/realch1-lat-lon", weights_only=False)
             self.regrid_indices_real = torch.from_numpy(np.load("/capstor/store/cscs/pasc/c38/real_grid_info/remap_indices.npy")).long()
             self.regrid_weights_real = torch.from_numpy(np.load("/capstor/store/cscs/pasc/c38/real_grid_info/remap_weights.npy"))
+        # The target variables as named in the target store (the real store's precipitation
+        # variable depends on the input frequency) and the transform descriptors, both recorded
+        # in each checkpoint's data spec.
+        self.target_channel_names = list(output_channel_names_real if self.real_target else output_channel_names)
+        self.transform_channels = list(transform_channels)
 
         #TODO switch hanbdling paths to Path rather than pure strings
         self._n_month_hour_channels = n_month_hour_channels

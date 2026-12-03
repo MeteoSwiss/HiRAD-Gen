@@ -5,7 +5,7 @@ dataset and model) with an error that did not name the cause, or was silently ig
 function raises ``ValueError`` listing every error it finds and returns warnings for settings that
 are only ignored (the caller logs them).
 """
-from typing import Dict, List, Mapping
+from typing import Dict, List, Mapping, Optional
 
 DIFFUSION_MODELS = ("diffusion", "patched_diffusion")
 
@@ -56,11 +56,15 @@ def check_generation_config(
     provides_prev_target: bool,
     checkpoints: Dict[str, Mapping] = None,
     expected_input_channels: Dict[str, int] = None,
+    data_differences: Dict[str, Optional[List[str]]] = None,
 ) -> List[str]:
-    """Check the generation config against the dataset and the checkpoints' ``model_args.json``.
+    """Check the generation config against the dataset and the checkpoints' ``model_args.json``
+    and ``data_spec.json``.
 
-    ``checkpoints`` and ``expected_input_channels`` are keyed by model ("regression", "diffusion");
-    the expected channels are what this config and dataset produce (``network_input_channels``).
+    ``checkpoints``, ``expected_input_channels`` and ``data_differences`` are keyed by model
+    ("regression", "diffusion"); the expected channels are what this config and dataset produce
+    (``network_input_channels``); the data differences are how the dataset differs from the data
+    the checkpoint was trained on (``checkpoint_data_differences``; None: it has no data spec).
     """
     errors, warnings = [], []
     prev_hr = bool(generation.get("prev_hr_conditioning", False))
@@ -86,5 +90,11 @@ def check_generation_config(
                           f"produces {expected}: check the dataset channels (input, static, "
                           "n_month_hour_channels) and generation.hr_mean_conditioning, "
                           "prev_hr_conditioning and patching against the model's training config")
+    for name, differences in (data_differences or {}).items():
+        if differences is None:
+            warnings.append(f"the {name} checkpoint has no data_spec.json: the data it was trained on "
+                            "is not checked")
+        for difference in differences or []:
+            errors.append(f"the {name} checkpoint was trained on other data: {difference}")
     _raise(errors, "generation")
     return warnings

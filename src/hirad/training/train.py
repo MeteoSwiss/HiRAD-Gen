@@ -33,6 +33,9 @@ from hirad.models import UNet, EDMPrecondSuperResolution
 from hirad.losses import ResidualLoss, RegressionLoss
 from hirad.datasets import init_train_valid_datasets_from_config, get_dataset_and_sampler_inference
 from hirad.datasets.preprocessing import dataset_to_device
+from hirad.datasets.data_spec import (
+    build_data_spec, checkpoint_data_differences, raise_if_different, read_data_spec, write_data_spec,
+)
 from hirad.inference import Generator
 from hirad.training.training_manager import TrainingManagerCorrDiff
 
@@ -160,6 +163,11 @@ def main(cfg: DictConfig) -> None:
     logger0.info(f"Output channels: {dataset.output_channels()}")
     logger0.info(f"Static channels: {dataset.static_channels()}")
 
+    # The data this run trains on (saved with the checkpoints below); a run resumed in the same
+    # checkpoint directory must train on the same data.
+    data_spec = build_data_spec(dataset, source="train.py")
+    raise_if_different(checkpoint_data_differences(checkpoint_dir, data_spec), f"the checkpoint in {checkpoint_dir}")
+
     # Normalization statistics, interpolation and regridding weights on the device
     dataset_to_device(dataset, dist.device, input_dtype, is_real_target)
 
@@ -234,6 +242,8 @@ def main(cfg: DictConfig) -> None:
         with open(os.path.join(checkpoint_dir, f'model_args.json'), 'w') as f:
             # json.dump(model_args, f)
             json.dump(OmegaConf.to_container(OmegaConf.structured(model_args), resolve=True), f)
+    if dist.rank == 0 and read_data_spec(checkpoint_dir) is None:
+        write_data_spec(checkpoint_dir, data_spec)
 
 
     if use_apex_gn:
@@ -248,7 +258,13 @@ def main(cfg: DictConfig) -> None:
     # Load the regression checkpoint if applicable #TODO test when training correction
     regression_net = None
     if cfg.training.io.get("regression_checkpoint_path"):
-        regression_net = training_manager.load_regression_model(to_absolute_path(cfg.training.io.regression_checkpoint_path))
+        regression_checkpoint_path = to_absolute_path(cfg.training.io.regression_checkpoint_path)
+        # The frozen regression model must see the data it was trained on.
+        differences = checkpoint_data_differences(regression_checkpoint_path, data_spec)
+        if differences is None:
+            logger0.warning("The regression checkpoint has no data_spec.json: the data it was trained on is not checked")
+        raise_if_different(differences, f"the regression checkpoint {regression_checkpoint_path}")
+        regression_net = training_manager.load_regression_model(regression_checkpoint_path)
 
 
     # Compute the number of required gradient accumulation rounds
@@ -327,10 +343,12 @@ def main(cfg: DictConfig) -> None:
     # Fine-tune warm start: when starting fresh (no local checkpoint to resume), optionally
     # initialise model weights from a pretrained checkpoint. Weights only (fresh optimizer,
     # cur_nimg=0, new LR schedule); tolerates the input growing by the lead-time channels.
+    # Fine-tuning may change the data on purpose, so differences are only reported.
     if cur_nimg == 0 and hasattr(cfg.training.io, "finetune_checkpoint_path"):
-        load_model_weights_partial(
-            to_absolute_path(cfg.training.io.finetune_checkpoint_path), model, dist.device
-        )
+        finetune_checkpoint_path = to_absolute_path(cfg.training.io.finetune_checkpoint_path)
+        for difference in checkpoint_data_differences(finetune_checkpoint_path, data_spec) or []:
+            logger0.warning(f"Fine-tuning from a checkpoint trained on other data: {difference}")
+        load_model_weights_partial(finetune_checkpoint_path, model, dist.device)
 
     # Compile the model and regression net if applicable
     if use_torch_compile:

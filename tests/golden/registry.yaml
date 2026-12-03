@@ -8,8 +8,13 @@
 # Overrides are Hydra override strings applied on top of the named entry config:
 #   setups.<name>.overrides            -> every stage
 #   setups.<name>.<stage>.overrides    -> that stage only
-# Dates are narrowed to small windows so dataset construction stays fast; the windows only
-# select which samples are used, not how they are processed.
+# Dates are narrowed to small windows so dataset construction stays fast. The windows select
+# which samples are used and, because the static fields are read at the start date, which static
+# fields: a window must lie where the target store's static fields equal those the checkpoint was
+# trained with (they are constant in the REAL store; COSMO's hsurf changes, see era_cosmo). The
+# data spec backfill (backfill_data_spec.py) checks every window against the checkpoint's data.
+#
+# backfill_data_spec: false (with a reason) leaves a setup's checkpoints without a data spec.
 
 common:
   grib_template_path: /capstor/store/cscs/pasc/c38/evalml/resources/inference/templates
@@ -25,6 +30,9 @@ era_real_train_window: &era_real_train_window
   - "dataset.start_date='2019-07-13'"
   - "dataset.end_date='2019-07-14'"
 era_real_times: &era_real_times ['20210713-1200', '20210713-1300', '20210713-1400']
+era_cosmo_train_window: &era_cosmo_train_window
+  - "dataset.start_date='2016-02-10'"
+  - "dataset.end_date='2016-02-11'"
 
 setups:
   era_real:
@@ -176,26 +184,32 @@ setups:
       Accepted by the user; era_cosmo may be retrained on ERA5 later. The COSMO target store moved
       to /capstor/store/mch/msopr/ml/datasets/ on 2026-11-19 (the c38/anemoi-datasets copy was
       deleted); all era_cosmo records were bitwise identical with the new path in torch mode.
+      The store's static hsurf changes on 2016-04 (up to 227 m) and 2019-04 (up to 95 m) and the
+      static fields are read at the start date, so the checkpoint (trained from 2015-11-29) saw the
+      first hsurf; the windows lie before 2016-04 (until 2026-12-02 they were in 2019/2020 and ran
+      the model with the third hsurf).
     confidence: medium-high (tp input differs from training, see provenance)
     checkpoints:
       regression: /capstor/store/cscs/pasc/c38/model_checkpoints/era_cosmo/regression
       diffusion: /capstor/store/cscs/pasc/c38/model_checkpoints/era_cosmo/diffusion
     generate:
       config: generate_era_cosmo
-      times: ['20200829-1200', '20200829-1300', '20200829-1400']
+      times: ['20160115-1200', '20160115-1300', '20160115-1400']
       overrides:
-        - "dataset.start_date='2020-08-29'"
-        - "dataset.end_date='2020-08-30'"
+        - "dataset.start_date='2016-01-15'"
+        - "dataset.end_date='2016-01-16'"
     train:
-      regression: {config: training_era_cosmo_regression, overrides: *era_real_train_window}
-      diffusion: {config: training_era_cosmo_diffusion, overrides: *era_real_train_window}
+      regression: {config: training_era_cosmo_regression, overrides: *era_cosmo_train_window}
+      diffusion: {config: training_era_cosmo_diffusion, overrides: *era_cosmo_train_window}
 
   ifso1280_real:
     description: IFS-HRES 0.1 deg forecasts (leads 1-12h, no lead-time conditioning) -> REAL-CH1.
     provenance: >
-      Current conf/dataset/anemoi_ifso1280_real_*.yaml. OPEN QUESTION: inference normalizes the
-      input with the inference store's own statistics (no input_stats_anemoi_dataset_path),
-      not the training store's.
+      Current conf/dataset/anemoi_ifso1280_real_*.yaml. The training store was purged from scratch
+      on 2026-10-31 and rebuilt on 2026-12-02 (identical metadata and statistics, data bitwise
+      identical where a copy survived). Since then generation normalizes the input with the
+      training store's statistics (input_stats_anemoi_dataset_path); before, it used the inference
+      store's own, shifted by up to 0.19 training std.
     confidence: medium
     checkpoints:
       regression: /capstor/store/cscs/pasc/c38/model_checkpoints/ifso1280_real/regression
@@ -209,15 +223,11 @@ setups:
         - "dataset.end_date='2025-03-01T12:00'"
         - ++generation.accumulate_tp=True
     train:
-      # The training store (scratch/pstamenk/ifs-hres-realch1/ifs_hres_traj_2020_202502.zarr) was
-      # purged on 2026-10-31 (metadata only, reads return NaN). The training path is exercised on
-      # the inference store instead, in a window the target still covers (it ends 2025-03-31).
       regression:
         config: training_ifso1280_real_regression_nolt
         overrides: &ifs_train_window
-          - dataset.input_anemoi_dataset_path=/capstor/scratch/cscs/mmcgloho/ifs-hres-realch1/ifs_hres_traj_202503_202608_1h_90step.zarr
-          - "dataset.start_date='2025-03-01T00:00'"
-          - "dataset.end_date='2025-03-01T12:00'"
+          - "dataset.start_date='2024-07-12T00:00'"
+          - "dataset.end_date='2024-07-12T12:00'"
       diffusion: {config: training_ifso1280_real_diffusion_patched_nolt, overrides: *ifs_train_window}
 
   ifso1280_real_ft:

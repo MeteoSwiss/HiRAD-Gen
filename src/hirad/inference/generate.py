@@ -27,6 +27,7 @@ from hirad.models.conditioning import date_embedding_channels, network_input_cha
 
 from hirad.datasets import get_dataset_and_sampler_inference
 from hirad.datasets.preprocessing import Preprocessor, dataset_to_device, unpack_batch
+from hirad.datasets.data_spec import build_data_spec, checkpoint_data_differences
 
 from hirad.utils.train_helpers import set_patch_shape
 
@@ -92,6 +93,7 @@ def main(cfg: DictConfig) -> None:
         dataset_cfg=dataset_cfg, times=times, has_lead_time=has_lead_time
     )
     is_real_target = dataset_cfg.get("type").split("_")[-1] == "real"
+    data_spec = build_data_spec(dataset, source="generate.py")
     dataset_to_device(dataset, dist.device, input_dtype, is_real_target)
     img_shape = dataset.image_shape()
     img_out_channels = len(dataset.output_channels())
@@ -127,7 +129,8 @@ def main(cfg: DictConfig) -> None:
     use_patching, img_shape, patch_shape = set_patch_shape(img_shape, patch_shape)
 
     # The constructor arguments (model_args.json) of the checkpoints to load. The config and dataset
-    # must match how the checkpoints were trained; checked before any weights are loaded.
+    # must match how the checkpoints were built and the data they were trained on (data_spec.json);
+    # checked before any weights are loaded.
     checkpoint_paths = {}
     if load_net_reg:
         checkpoint_paths["regression"] = cfg.generation.io.reg_ckpt_path
@@ -153,6 +156,8 @@ def main(cfg: DictConfig) -> None:
         provides_prev_target=getattr(dataset, "provides_prev_target", False),
         checkpoints=checkpoints,
         expected_input_channels=expected_channels,
+        data_differences={name: checkpoint_data_differences(path, data_spec)
+                          for name, path in checkpoint_paths.items()},
     ):
         logger0.warning(warning)
 

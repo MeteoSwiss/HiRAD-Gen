@@ -124,7 +124,8 @@ def make_deterministic(strict: bool) -> None:
 
 
 def record_saved_checkpoint(rec: Recorder, run_dir: Path, production_dir: str) -> None:
-    """Record what train.py wrote (model_args.json, state-dict layout) and drop the large files."""
+    """Record what train.py wrote (model_args.json, data_spec.json, state-dict layout) and drop the
+    large files."""
     checkpoint_dirs = sorted(run_dir.glob("checkpoints_*"))
     if len(checkpoint_dirs) != 1:
         raise RuntimeError(f"expected one checkpoints_* dir in {run_dir}, found {checkpoint_dirs}")
@@ -134,6 +135,13 @@ def record_saved_checkpoint(rec: Recorder, run_dir: Path, production_dir: str) -
         rec.json("saved/model_args", json.load(f))
     with open(Path(production_dir) / "model_args.json") as f:
         rec.json("production/model_args", json.load(f))
+    # The data spec (as a record, so references from before it existed still compare).
+    for label, directory in (("saved", checkpoint_dir), ("production", Path(production_dir))):
+        data_spec = directory / "data_spec.json"
+        if data_spec.is_file():
+            with open(data_spec) as f:
+                rec.json(f"{label}/data_spec", json.load(f))
+    (checkpoint_dir / "data_spec.json").unlink(missing_ok=True)
     files = sorted(p.name for p in checkpoint_dir.glob("*.pt"))
     rec.json("saved/files", files)
     for path in checkpoint_dir.glob("*.pt"):

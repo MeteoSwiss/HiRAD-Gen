@@ -210,6 +210,11 @@ def _common_patches():
         "torch.distributed.all_reduce": MagicMock(),
         f"{_MOD}.DistributedDataParallel": MagicMock(side_effect=lambda model, **kw: model),
         f"{_MOD}.RandomPatching2D": MagicMock(),
+        # Data spec files: built from the (mock) dataset, none in the (fake) checkpoint directories.
+        f"{_MOD}.build_data_spec": MagicMock(return_value={"input_channels": ["2t"]}),
+        f"{_MOD}.checkpoint_data_differences": MagicMock(return_value=None),
+        f"{_MOD}.read_data_spec": MagicMock(return_value=None),
+        f"{_MOD}.write_data_spec": MagicMock(),
     }
     return patches, mock_dist, mock_dataset, mock_model, mock_tm, mock_loss, mock_optimizer
 
@@ -691,3 +696,53 @@ class TestRegressionModelLoading:
         _run_main(cfg, patches)
         res_loss_call = patches[f"{_MOD}.ResidualLoss"].call_args
         assert res_loss_call[1]["regression_net"] is mock_reg_net
+
+
+############################################################################
+#                     Data spec (data_spec.json)                           #
+############################################################################
+
+
+def _differences_for(target, differences):
+    """checkpoint_data_differences that finds ``differences`` only in the directory ``target``."""
+    return MagicMock(side_effect=lambda path, spec: differences if path == target else None)
+
+
+class TestDataSpec:
+    DIFFERENCE = "output_mean of tp: trained with -3.92, given -3.81"
+
+    def test_written_with_a_new_checkpoint(self):
+        patches, *_ = _common_patches()
+        _run_main(_cfg(), patches)
+        patches[f"{_MOD}.write_data_spec"].assert_called_once_with(
+            "/tmp/test_ckpts/checkpoints_diffusion", patches[f"{_MOD}.build_data_spec"].return_value)
+
+    def test_kept_when_the_checkpoint_directory_has_one(self):
+        patches, *_ = _common_patches()
+        patches[f"{_MOD}.read_data_spec"].return_value = {"input_channels": ["2t"]}
+        _run_main(_cfg(), patches)
+        patches[f"{_MOD}.write_data_spec"].assert_not_called()
+
+    def test_resuming_on_other_data_stops_before_building_the_model(self):
+        patches, *_ = _common_patches()
+        patches[f"{_MOD}.checkpoint_data_differences"] = _differences_for(
+            "/tmp/test_ckpts/checkpoints_diffusion", [self.DIFFERENCE])
+        with pytest.raises(ValueError, match="the checkpoint in /tmp/test_ckpts/checkpoints_diffusion") as error:
+            _run_main(_cfg(), patches)
+        assert self.DIFFERENCE in str(error.value)
+        patches[f"{_MOD}.TrainingManagerCorrDiff"].assert_not_called()
+
+    def test_regression_checkpoint_trained_on_other_data_stops(self):
+        patches, _, _, _, mock_tm, _, _ = _common_patches()
+        patches[f"{_MOD}.checkpoint_data_differences"] = _differences_for("/fake/regression", [self.DIFFERENCE])
+        with pytest.raises(ValueError, match="the regression checkpoint /fake/regression") as error:
+            _run_main(_cfg(), patches)
+        assert self.DIFFERENCE in str(error.value)
+        mock_tm.load_regression_model.assert_not_called()
+
+    def test_finetuning_from_a_checkpoint_trained_on_other_data_continues(self):
+        patches, *_ = _common_patches()
+        patches[f"{_MOD}.checkpoint_data_differences"] = _differences_for("/fake/finetune", [self.DIFFERENCE])
+        patches[f"{_MOD}.load_model_weights_partial"] = MagicMock()
+        _run_main(_cfg(training={"io": {"finetune_checkpoint_path": "/fake/finetune"}}), patches)
+        patches[f"{_MOD}.load_model_weights_partial"].assert_called_once()
