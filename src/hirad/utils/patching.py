@@ -634,32 +634,16 @@ def image_batching(
     )
     patch_num = patch_num_x * patch_num_y
 
-    # Cast to float for unfold
-    if input.dtype == torch.int32:
-        input_padded = input_padded.view(torch.float32)
-    elif input.dtype == torch.int64:
-        input_padded = input_padded.view(torch.float64)
-
-    x_unfold = torch.nn.functional.unfold(
-        input=input_padded,
-        kernel_size=(patch_shape_y, patch_shape_x),
-        stride=(
-            patch_shape_y - overlap_pix - boundary_pix,
-            patch_shape_x - overlap_pix - boundary_pix,
-        ),
-    )
-
-    # Cast back to original dtype
-    if input.dtype in [torch.int32, torch.int64]:
-        x_unfold = x_unfold.view(input.dtype)
-
-    x_unfold = rearrange(
-        x_unfold,
-        "b (c p_h p_w) (nb_p_h nb_p_w) -> (nb_p_w nb_p_h b) c p_h p_w",
-        p_h=patch_shape_y,
-        p_w=patch_shape_x,
-        nb_p_h=patch_num_y,
-        nb_p_w=patch_num_x,
+    # The patches as a strided view (b, c, nb_p_h, nb_p_w, p_h, p_w), copied once into the
+    # (nb_p_w nb_p_h b) c p_h p_w layout. torch.nn.functional.unfold gives the same values, but its
+    # im2col kernel copies each patch row in a single thread: 140 ms per call for 384x384 patches.
+    patches = input_padded.unfold(
+        2, patch_shape_y, patch_shape_y - overlap_pix - boundary_pix
+    ).unfold(3, patch_shape_x, patch_shape_x - overlap_pix - boundary_pix)
+    x_unfold = (
+        patches.permute(3, 2, 0, 1, 4, 5)
+        .clone(memory_format=torch.contiguous_format)
+        .view(patch_num * batch_size, -1, patch_shape_y, patch_shape_x)
     )
     if input_interp is not None:
         input_interp_repeated = input_interp.repeat(patch_num, 1, 1, 1)

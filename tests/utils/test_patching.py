@@ -540,6 +540,64 @@ class TestImageBatching:
         torch.testing.assert_close(patches[3*12:3*13, :, 2:, :4], expected_patch_top_right)
         torch.testing.assert_close(patches[3*15:, :, :4, :4], expected_patch_bottom_right)
 
+
+def _unfold_reference(x, patch_shape_y, patch_shape_x, overlap_pix, boundary_pix):
+    """The patches as image_batching made them with torch.nn.functional.unfold."""
+    img_shape_y, img_shape_x = x.shape[-2:]
+    stride_y = patch_shape_y - overlap_pix - boundary_pix
+    stride_x = patch_shape_x - overlap_pix - boundary_pix
+    patch_num_y, patch_num_x = math.ceil(img_shape_y / stride_y), math.ceil(img_shape_x / stride_x)
+    pad_y = stride_y * (patch_num_y - 1) + patch_shape_y + boundary_pix - img_shape_y - boundary_pix
+    pad_x = stride_x * (patch_num_x - 1) + patch_shape_x + boundary_pix - img_shape_x - boundary_pix
+    padded = torch.nn.functional.pad(x, (boundary_pix, pad_x, boundary_pix, pad_y), mode="reflect")
+    float_dtype = {torch.int32: torch.float32, torch.int64: torch.float64}.get(x.dtype)
+    if float_dtype is not None:
+        padded = padded.view(float_dtype)
+    unfolded = torch.nn.functional.unfold(
+        padded, kernel_size=(patch_shape_y, patch_shape_x), stride=(stride_y, stride_x))
+    if float_dtype is not None:
+        unfolded = unfolded.view(x.dtype)
+    b = x.shape[0]
+    return (unfolded.reshape(b, -1, patch_shape_y, patch_shape_x, patch_num_y, patch_num_x)
+            .permute(5, 4, 0, 1, 2, 3).reshape(-1, unfolded.shape[1] // (patch_shape_y * patch_shape_x),
+                                               patch_shape_y, patch_shape_x))
+
+
+class TestImageBatchingMatchesUnfold:
+    """image_batching extracts the patches with a strided view instead of unfold (im2col, slow
+    for large patches); the patches must be exactly the ones unfold gives."""
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int32, torch.int64])
+    @pytest.mark.parametrize("img_shape, patch_shape, overlap_pix, boundary_pix", [
+        ((64, 64), (32, 32), 0, 0),
+        ((64, 64), (16, 16), 4, 2),
+        ((61, 75), (16, 24), 4, 2),
+        ((61, 75), (24, 16), 3, 0),
+        ((30, 40), (30, 40), 0, 0),
+        ((28, 36), (32, 40), 0, 2),
+    ])
+    def test_identical_to_unfold(self, dtype, img_shape, patch_shape, overlap_pix, boundary_pix):
+        x = torch.randn(3, 2, *img_shape, dtype=torch.float64) * 100
+        x = x.to(dtype)
+        out = image_batching(x, *patch_shape, overlap_pix=overlap_pix, boundary_pix=boundary_pix)
+        expected = _unfold_reference(x, *patch_shape, overlap_pix, boundary_pix)
+        assert out.dtype == dtype and out.shape == expected.shape
+        assert torch.equal(out, expected)
+        assert out.is_contiguous()
+
+    def test_channels_last_input(self):
+        x = torch.randn(4, 3, 61, 75).to(memory_format=torch.channels_last)
+        out = image_batching(x, 16, 24, overlap_pix=4, boundary_pix=2)
+        assert torch.equal(out, _unfold_reference(x, 16, 24, 4, 2))
+        assert out.is_contiguous()
+
+    def test_output_does_not_alias_input(self):
+        x = torch.randn(2, 3, 32, 32)
+        original = x.clone()
+        out = image_batching(x, 32, 32, overlap_pix=0, boundary_pix=0)
+        out.add_(1)
+        assert torch.equal(x, original)
+
 ############################################################################
 #                          image_fuse — function                           #
 ############################################################################
