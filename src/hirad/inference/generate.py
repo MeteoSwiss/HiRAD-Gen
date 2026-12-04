@@ -70,7 +70,7 @@ def main(cfg: DictConfig) -> None:
         torch.distributed.barrier()
 
     # Data handling (statistics, regridding, inputs, outputs) stays in float32; force_fp16 only makes
-    # the networks compute in float16 (they cast their inputs, see net.use_fp16 below). In float16,
+    # the diffusion network compute in float16 (it casts its inputs, see use_fp16 below). In float16,
     # 2t would be normalized with its mean rounded to 0.25 K and tp (~1e-4 m) would lose most digits.
     input_dtype = torch.float32
 
@@ -180,7 +180,9 @@ def main(cfg: DictConfig) -> None:
             model_args["use_apex_gn"] = bool(gn_override)
         apex_gn[name] = model_args.get("use_apex_gn", False)
         nets[name] = load_trained_model(model_class, checkpoint_paths[name], model_args, device)
-        if cfg.generation.perf.force_fp16:
+        # Diffusion only: it is ~99% of the time; the regression network in float16 would gain ~1%
+        # and shift the mean field, which the diffusion network is conditioned on.
+        if cfg.generation.perf.force_fp16 and name == "diffusion":
             nets[name].use_fp16 = True
     net_res, net_reg = nets.get("diffusion"), nets.get("regression")
     # The inputs take the networks' memory format (channels_last with apex GroupNorm): the

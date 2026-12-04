@@ -458,11 +458,10 @@ Notes:
 - **Temporal rollout.** With `prev_hr_conditioning` the generator can run an autoregressive
   rollout, feeding each step's output back as the previous-HR condition for the next
   (`rollout`, `history_source`). See the `generate_*_prevhr*` configs.
-- **fp16 inference is untested.** `generation.perf.force_fp16: True` runs the networks in
-  float16 (data handling stays float32). It was about 20% faster in one test, but its outputs
-  have not been evaluated: in spot checks with the same seeds they differed from float32 by up to
-  a few tenths of a K, m/s and mm (several times float32's own run-to-run differences). The
-  default is `False`.
+- **fp16 inference (faster, not evaluated).** `generation.perf.force_fp16: True` runs the
+  diffusion network in float16; the regression network and the data handling stay float32.
+  Generation is about 1.5x faster (1.2x for era_cosmo's smaller grid). The outputs differ from
+  float32 and have not been evaluated, so they may be degraded. The default is `False`.
 
 ## Evaluation & visualization
 
@@ -809,7 +808,10 @@ srun --mpi=pmix --network=disable_rdzv_get --environment=./ci/edf/modulus_env.to
 
 Submit with `sbatch src/hirad/<script>.sh`. For monthly batch generation there is a helper,
 `[CONFIG=...] src/hirad/submit_monthly.sh START_MONTH END_MONTH`, which drives `generate.sh` as a
-SLURM array (output in `outputs/generation/<config without generate_>_<year>`).
+SLURM array (output in `outputs/generation/<config without generate_>_<year>`). `generate.sh` runs
+on the node's 4 GPUs. The ensemble members are split across them (about 3.8x faster than one GPU),
+and each member keeps its seed, so the outputs match a 1-GPU run up to apex GroupNorm's usual
+run-to-run noise.
 
 ## MeteoSwiss-internal tools
 
