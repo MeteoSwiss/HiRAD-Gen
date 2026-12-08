@@ -190,13 +190,16 @@ def main(cfg: DictConfig) -> None:
     use_apex_gn = apex_gn["diffusion"] if "diffusion" in apex_gn else apex_gn["regression"]
 
     # Reset since we are using a different mode.
+    # dynamic=False: a GPU whose calls have two batch sizes (5 members in calls of 4 run as 3 + 2)
+    # gets one fixed-size graph per size. The default recompiles with a symbolic batch size, where
+    # apex GroupNorm's channels_last check fails ("Only support NHWC layout").
     if cfg.generation.perf.use_torch_compile:
         torch._dynamo.config.cache_size_limit = 264
         torch._dynamo.reset()
         if net_res:
-            net_res = torch.compile(net_res)
+            net_res = torch.compile(net_res, dynamic=False)
         if net_reg:
-            net_reg = torch.compile(net_reg)
+            net_reg = torch.compile(net_reg, dynamic=False)
 
 
 
