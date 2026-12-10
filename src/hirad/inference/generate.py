@@ -15,6 +15,12 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolE
 
 from hirad.models import EDMPrecondSuperResolution, UNet
 from hirad.inference import Generator
+from hirad.inference.rank_groups import (
+    gpus_per_time_step,
+    make_rank_group,
+    split_units,
+    time_step_units,
+)
 from hirad.utils.inference_utils import (
     save_results,
     forecast_run_key_and_step,
@@ -203,6 +209,43 @@ def main(cfg: DictConfig) -> None:
 
 
 
+    # The GPUs form groups of gpus_per_time, each generating its own block of time steps with the
+    # ensemble split over its GPUs (see rank_groups). An autoregressive rollout carries each
+    # member's prediction to the next time step, so it generates every time step on all GPUs.
+    autoregressive = (
+        cfg.generation.get("rollout", False)
+        and cfg.generation.get("prev_hr_conditioning", False)
+        and cfg.generation.get("history_source", "rollout") == "rollout"
+    )
+    gpus_setting = cfg.generation.perf.get("gpus_per_time", "auto")
+    if autoregressive:
+        if str(gpus_setting) != "auto" and int(gpus_setting) != dist.world_size:
+            raise ValueError(
+                f"generation.perf.gpus_per_time={gpus_setting}: an autoregressive rollout runs every "
+                f"time step on all {dist.world_size} GPUs (set auto)"
+            )
+        gpus_per_time, blocks = dist.world_size, [list(range(len(sampler)))]
+    else:
+        all_times = dataset.time()
+        all_base_times = dataset.base_time() if hasattr(dataset, "base_time") else None
+        units = time_step_units(
+            [all_times[i] for i in sampler],
+            [all_base_times[i] for i in sampler] if all_base_times is not None else None,
+            whole_runs=bool(cfg.generation.get("accumulate_tp", False)),
+        )
+        members = 1 if cfg.generation.inference_mode == "regression" else cfg.generation.num_ensembles
+        gpus_per_time = gpus_per_time_step(dist.world_size, members, units, gpus_setting)
+        blocks = split_units(units, dist.world_size // gpus_per_time)
+    group_index, rank_group, wait_group = make_rank_group(dist.rank, dist.world_size, gpus_per_time)
+    # Positions in the generation order (sampler) this group generates; they set the seeds.
+    positions = blocks[group_index]
+    is_writer = rank_group.rank == 0
+    group_label = f" (group {group_index} of {len(blocks)})" if len(blocks) > 1 else ""
+    logger0.info(
+        f"{dist.world_size} GPU(s), {gpus_per_time} per time step ({gpus_setting}): {len(blocks)} "
+        f"group(s) generating {[len(block) for block in blocks]} time steps"
+    )
+
     generator = Generator(
         net_reg=net_reg,
         net_res=net_res,
@@ -211,7 +254,7 @@ def main(cfg: DictConfig) -> None:
         hr_mean_conditioning=cfg.generation.hr_mean_conditioning,
         n_out_channels=img_out_channels,
         inference_mode=cfg.generation.inference_mode,
-        dist=dist,
+        dist=rank_group,
         )
 
     if use_patching:
@@ -233,7 +276,7 @@ def main(cfg: DictConfig) -> None:
     grib_template_path = getattr(_io_cfg, "grib_template_path", "")
     logger0.info(f"Generating images, saving results to {output_path}...")
     batch_size = 1
-    warmup_steps = min(len(times) - 1, 2)
+    warmup_steps = max(0, min(len(positions) - 1, 2))
     enable_timing = cfg.generation.perf.get("enable_timing", True)
     _t = _sync_t if enable_timing else (lambda: 0.0)
 
@@ -252,11 +295,10 @@ def main(cfg: DictConfig) -> None:
             with torch.inference_mode():
 
                 data_loader = torch.utils.data.DataLoader(
-                    dataset=dataset, sampler=sampler, batch_size=1, pin_memory=True,
+                    dataset=dataset, sampler=[sampler[p] for p in positions], batch_size=1, pin_memory=True,
                     num_workers=4, persistent_workers=True,
                 )
-                time_index = -1
-                if dist.rank == 0:
+                if is_writer:
                     num_writer_workers = cfg.generation.perf.num_writer_workers
                     writer_executor = ThreadPoolExecutor(max_workers=num_writer_workers)
                     # The torch files are written by a separate process: torch.save holds the
@@ -380,7 +422,9 @@ def main(cfg: DictConfig) -> None:
                 # t_iter_end is updated at the end of each loop body; the gap between
                 # t_iter_end[i] and the start of body[i+1] equals DataLoader fetch time.
                 t_iter_end = _t()
-                for index, batch in enumerate(iter(data_loader)):
+                for step, batch in enumerate(iter(data_loader)):
+                    position = positions[step]  # in the generation order: sets the seeds
+                    sample = sampler[position]  # in the dataset
                     batch = unpack_batch(batch, dataset)
                     lead_time_label = (
                         batch.lead_time_label.to(dist.device) if batch.lead_time_label is not None else None
@@ -390,11 +434,10 @@ def main(cfg: DictConfig) -> None:
 
                     t_preproc_start = _t()
                     
-                    time_index += 1
-                    if dist.rank == 0:
-                        logger0.info(f"starting index: {time_index} time: {times[sampler[time_index]]}")
+                    if is_writer:
+                        logger.info(f"starting index: {position} time: {times[sample]}{group_label}")
 
-                    if time_index == warmup_steps:
+                    if step == warmup_steps:
                         start.record()
 
                     # The target is written as stored (rows not flipped, physical units); the
@@ -403,12 +446,12 @@ def main(cfg: DictConfig) -> None:
                     image_lr = preprocessor.input(batch.input, cast=False)
                     date_embedding = preprocessor.date_embedding(batch.date_info)
 
-                    random_seed = cfg.generation.get("random_seed", None)+index if cfg.generation.get("randomize", False) and cfg.generation.get("random_seed", None) is not None else None
+                    random_seed = cfg.generation.get("random_seed", None)+position if cfg.generation.get("randomize", False) and cfg.generation.get("random_seed", None) is not None else None
                     t_preproc_end = _t()
 
                     prev_hr = None
                     if prev_hr_conditioning:
-                        cur_pos = sampler[time_index]
+                        cur_pos = sample
                         # Reset point? times[cur_pos] is a 'YYYYMMDD-HHMM' string; reset when the
                         # hour-of-day aligns with the period (e.g. 24 -> every day at 00:00).
                         reset_now = False
@@ -439,7 +482,7 @@ def main(cfg: DictConfig) -> None:
                                                 prev_hr=prev_hr,
                                                 randomize=cfg.generation.get("randomize", False),
                                                 random_seed=random_seed,
-                                                skip_timing=(not enable_timing or time_index < warmup_steps),
+                                                skip_timing=(not enable_timing or step < warmup_steps),
                                             )
                     t_gen_end = _t()
 
@@ -451,10 +494,10 @@ def main(cfg: DictConfig) -> None:
                         # (shape (E_local, C, H, W)); the ensemble split across ranks is stable across
                         # steps, so each rank carries its slice forward with no gather/broadcast.
                         prev_out = image_out_local
-                        prev_pos = sampler[time_index]
+                        prev_pos = sample
 
                     t_postproc_start = _t()
-                    if dist.rank == 0:
+                    if is_writer:
                         batch_size = image_out.shape[0]
                         # write out data in a seperate thread so we don't hold up inferencing
                         image_tar = image_tar[0].squeeze().cpu().numpy()
@@ -476,8 +519,8 @@ def main(cfg: DictConfig) -> None:
                         is_forecast = base_times is not None
                         if tp_idx is not None or (input_tp_idx is not None and is_forecast):
                             run_key, step_num = forecast_run_key_and_step(
-                                times[sampler[time_index]],
-                                base_times[sampler[time_index]] if base_times is not None else None,
+                                times[sample],
+                                base_times[sample] if base_times is not None else None,
                             )
                             final_step = tp_run_max_lead is not None and step_num >= tp_run_max_lead
                             if input_tp_idx is not None and is_forecast:
@@ -495,7 +538,7 @@ def main(cfg: DictConfig) -> None:
                     t_postproc_end = _t()
 
                     t_write_start = _t()
-                    if dist.rank == 0:
+                    if is_writer:
                         # At most num_writer_workers time steps in writing: generation faster
                         # than the writers waits here instead of piling results up in memory.
                         pending_writes = [f for f in writer_threads if not f.done()]
@@ -504,13 +547,13 @@ def main(cfg: DictConfig) -> None:
                         writer_future = writer_executor.submit(
                             save_results,
                             output_path,
-                            times[sampler[time_index]],
+                            times[sample],
                             dataset,
                             prediction_ensemble,
                             image_tar,
                             baseline,
                             mean_pred if image_reg is not None else None,
-                            base_time=base_times[sampler[time_index]] if base_times is not None else None,
+                            base_time=base_times[sample] if base_times is not None else None,
                             output_format=output_format,
                             grib_template_path=grib_template_path,
                             torch_writer=torch_writer,
@@ -519,7 +562,7 @@ def main(cfg: DictConfig) -> None:
                         writer_threads.append(writer_future)
                     t_write_end = _t()
 
-                    if enable_timing and time_index >= warmup_steps:
+                    if enable_timing and step >= warmup_steps:
                         timed_step_count += 1
                         step_timings["data_loading"] += t_data_load
                         step_timings["preprocessing"] += t_preproc_end - t_preproc_start
@@ -532,7 +575,7 @@ def main(cfg: DictConfig) -> None:
                 end.record()
                 end.synchronize()
 
-                if dist.rank == 0:
+                if is_writer:
                     # Sanity check, now that every run's steps are in: flag any forecast run
                     # whose baseline tp never decreased (see validate_tp_not_pre_accumulated),
                     # in case the "input is always deaccumulated" assumption behind
@@ -540,11 +583,11 @@ def main(cfg: DictConfig) -> None:
                     for run_key, raw_history in baseline_tp_raw_history.items():
                         validate_tp_not_pre_accumulated(raw_history, run_key)
 
+                timed_steps = len(positions) - warmup_steps
                 elapsed_time = (
-                    start.elapsed_time(end) / 1000.0 if use_cuda_timing else 0
+                    start.elapsed_time(end) / 1000.0 if use_cuda_timing and timed_steps > 0 else 0
                 )  # Convert ms to s
-                timed_steps = time_index + 1 - warmup_steps
-                if dist.rank == 0 and use_cuda_timing:
+                if dist.rank == 0 and use_cuda_timing and timed_steps > 0:
                     average_time_per_batch_element = elapsed_time / timed_steps / batch_size
                     logger.info(
                         f"Total time to run {timed_steps} steps and {batch_size} members = {elapsed_time} s"
@@ -555,7 +598,7 @@ def main(cfg: DictConfig) -> None:
 
                 # Log per-section timing breakdown
                 if dist.rank == 0 and timed_step_count > 0:
-                    logger0.info("--- Inference timing breakdown (avg over timed steps, wall-clock GPU-synced) ---")
+                    logger0.info(f"--- Inference timing breakdown (avg over timed steps, wall-clock GPU-synced) ---{group_label}")
                     for key in ["data_loading", "preprocessing", "generation", "postprocessing", "io_submit"]:
                         avg = step_timings[key] / timed_step_count
                         logger0.info(f"  {key:20s}: {avg:.3f} s/step")
@@ -578,13 +621,16 @@ def main(cfg: DictConfig) -> None:
                                 logger0.info(f"  {'diff_net_fwd/call':20s}: {per_call_ms:.1f} ms/call")
 
                 # make sure all the workers are done writing
-                if dist.rank == 0:
+                if is_writer:
                     for thread in list(writer_threads):
                         thread.result()
                         writer_threads.remove(thread)
                     writer_executor.shutdown()
                     if torch_writer is not None:
                         torch_writer.shutdown()
+                # The groups finish at different times; wait for all on the CPU (see make_rank_group).
+                if wait_group is not None:
+                    torch.distributed.barrier(group=wait_group)
 
     logger0.info("Generation Completed.")
 

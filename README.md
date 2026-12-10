@@ -458,6 +458,16 @@ Notes:
 - **Temporal rollout.** With `prev_hr_conditioning` the generator can run an autoregressive
   rollout, feeding each step's output back as the previous-HR condition for the next
   (`rollout`, `history_source`). See the `generate_*_prevhr*` configs.
+- **Several GPUs.** The GPUs form groups of `generation.perf.gpus_per_time`; each group
+  generates its own block of time steps, with the ensemble split over its GPUs and written by
+  its first GPU. `auto` (the default) picks the size with the shortest estimated run: one GPU
+  per time step when there are at least as many time steps as GPUs, more when there are fewer.
+  One member already fills a GPU, so a GPU with 4 members takes 4x as long per time step as
+  with 1. Splitting by time is therefore as fast as splitting the ensemble (1-6% faster, as
+  every GPU of a group also runs the regression network), and much faster when the ensemble
+  does not fill the GPUs (1 member on 4 GPUs: 4x). Each member keeps its seed whatever the
+  split. With `accumulate_tp`, a forecast run (a day of reanalysis) stays in one group. An
+  autoregressive rollout always runs every time step on all GPUs.
 - **fp16 inference (faster, not evaluated).** `generation.perf.force_fp16: True` runs the
   diffusion network in float16; the regression network and the data handling stay float32.
   Generation is about 1.5x faster (1.2x for era_cosmo's smaller grid). The outputs differ from
@@ -809,9 +819,8 @@ srun --mpi=pmix --network=disable_rdzv_get --environment=./ci/edf/modulus_env.to
 Submit with `sbatch src/hirad/<script>.sh`. For monthly batch generation there is a helper,
 `[CONFIG=...] src/hirad/submit_monthly.sh START_MONTH END_MONTH`, which drives `generate.sh` as a
 SLURM array (output in `outputs/generation/<config without generate_>_<year>`). `generate.sh` runs
-on the node's 4 GPUs. The ensemble members are split across them (about 3.8x faster than one GPU),
-and each member keeps its seed, so the outputs match a 1-GPU run up to apex GroupNorm's usual
-run-to-run noise.
+on the node's 4 GPUs, about 4x faster than one GPU (see "Several GPUs" above). Each member keeps
+its seed, so the outputs match a 1-GPU run up to apex GroupNorm's usual run-to-run noise.
 
 ## MeteoSwiss-internal tools
 

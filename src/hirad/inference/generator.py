@@ -8,9 +8,9 @@ import random
 import torch
 from torch.distributed import gather
 from hirad.utils.inference_utils import regression_step, diffusion_step
-from hirad.distributed import DistributedManager
 from hirad.utils.patching import GridPatching2D
 from hirad.inference import stochastic_sampler
+from hirad.inference.rank_groups import RankGroup
 
 
 def _sync_t() -> float:
@@ -20,14 +20,16 @@ def _sync_t() -> float:
     return time.perf_counter()
 
 
-def gather_members(image_out: torch.Tensor, counts: list[int], rank: int, world_size: int):
+def gather_members(image_out: torch.Tensor, counts: list[int], rank: int, world_size: int,
+                   group=None, dst: int = 0):
     """Gather every rank's ensemble members on rank 0, concatenated in rank order.
 
-    counts[r] is the number of members on rank r. Ranks can hold different numbers of members
-    (11 members on 4 GPUs: 3/3/3/2), but gather needs the same tensor size from every rank, and
-    NCCL does not check it: a smaller tensor leaves rank 0 waiting forever. So each rank pads to
-    the largest count and rank 0 drops the padding; with an even split nothing is padded.
-    Returns the members on rank 0 and None on the other ranks.
+    rank, world_size and counts are within the process group `group` (None: all ranks), whose
+    rank 0 is the global rank dst. counts[r] is the number of members on rank r. Ranks can hold
+    different numbers of members (11 members on 4 GPUs: 3/3/3/2), but gather needs the same
+    tensor size from every rank, and NCCL does not check it: a smaller tensor leaves rank 0
+    waiting forever. So each rank pads to the largest count and rank 0 drops the padding; with
+    an even split nothing is padded. Returns the members on rank 0 and None on the other ranks.
     """
     if image_out.shape[0] != counts[rank]:
         raise RuntimeError(
@@ -40,7 +42,7 @@ def gather_members(image_out: torch.Tensor, counts: list[int], rank: int, world_
     # gather copies raw memory, so every rank sends the same layout
     send = send.contiguous()
     gathered = [torch.zeros_like(send) for _ in range(world_size)] if rank == 0 else None
-    gather(send, gather_list=gathered, dst=0)
+    gather(send, gather_list=gathered, dst=dst, group=group)
     if rank != 0:
         return None
     return torch.cat([g[:n] for g, n in zip(gathered, counts)])
@@ -55,9 +57,10 @@ class Generator():
                 hr_mean_conditioning: bool, 
                 n_out_channels: int, 
                 inference_mode: str,
-                dist: DistributedManager,
+                dist: RankGroup,
                 ):
-        
+        """dist: the GPUs generating a time step together; the ensemble is split over them."""
+
         self.net_reg = net_reg
         self.net_res = net_res
         self.batch_size = batch_size
@@ -176,7 +179,8 @@ class Generator():
                         img_lr=image_lr.expand(
                             self.batch_size, -1, -1, -1
                         ).to(memory_format=torch.channels_last),
-                        rank=self.dist.rank,
+                        # the progress bar: one per job, not per group
+                        rank=self.dist.global_rank,
                         device=image_lr.device,
                         mean_hr=mean_hr,
                         # Match the ensemble batch of img_lr; the patched lead-time embedding
@@ -228,8 +232,11 @@ class Generator():
                     if self.inference_mode == "regression" else self.rank_member_counts
                 )
                 _t0 = _t()
-                torch.distributed.barrier()
-                gathered = gather_members(image_out, counts, self.dist.rank, self.dist.world_size)
+                torch.distributed.barrier(group=self.dist.group)
+                gathered = gather_members(
+                    image_out, counts, self.dist.rank, self.dist.world_size,
+                    group=self.dist.group, dst=self.dist.dst,
+                )
                 if not skip_timing:
                     self._timings["gather"] += _t() - _t0
                     self._timing_counts["gather"] += 1

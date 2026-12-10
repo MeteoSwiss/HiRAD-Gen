@@ -48,6 +48,10 @@ perf:
   num_writer_workers: 8
     # Threads writing the results, one time step each (the torch files through one writer
     # process); generation waits while this many time steps are still being written.
+  gpus_per_time: auto
+    # GPUs per time step: the GPUs form groups of this size, each generating its own time steps
+    # with the ensemble split over its GPUs. auto: the fastest estimate (one GPU per time step when
+    # there are enough time steps). An autoregressive rollout always uses all GPUs per time step.
 
 io:
   res_ckpt_path: /capstor/store/cscs/pasc/c38/model_checkpoints/era_cosmo/diffusion/

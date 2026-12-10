@@ -1,5 +1,4 @@
 from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,6 +8,7 @@ import torch.multiprocessing as mp
 
 import hirad.inference.generator as generator_module
 from hirad.inference.generator import Generator, gather_members
+from hirad.inference.rank_groups import RankGroup
 
 
 def _generator(ensemble_size, batch_size, rank, world_size):
@@ -20,7 +20,7 @@ def _generator(ensemble_size, batch_size, rank, world_size):
         hr_mean_conditioning=False,
         n_out_channels=4,
         inference_mode="all",
-        dist=SimpleNamespace(rank=rank, world_size=world_size),
+        dist=RankGroup(rank=rank, world_size=world_size),
     )
 
 
@@ -91,11 +91,35 @@ def _gather_worker(rank, world_size, init_file, cases):
         dist.destroy_process_group()
 
 
+def _group_gather_worker(rank, world_size, init_file):
+    """Groups of 2 (ranks 0-1 and 2-3), each gathering its own members on its first rank."""
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+        index, rank_in_group = divmod(rank, 2)
+        counts = [3, 2]
+        local = torch.full((counts[rank_in_group], 1, 1, 1), float(rank))
+        out = gather_members(local, counts, rank_in_group, 2, group=groups[index], dst=2 * index)
+        if rank_in_group == 0:
+            expected = [float(rank)] * 3 + [float(rank + 1)] * 2
+            assert out[:, 0, 0, 0].tolist() == expected, (rank, out[:, 0, 0, 0])
+        else:
+            assert out is None
+    finally:
+        dist.destroy_process_group()
+
+
 class TestGatherMembers:
     def test_unequal_member_counts(self, tmp_path):
         """4 processes gather 3/3/3/2, 6/5/5/5, 1/1/0/0 and an even 2/2/2/2 split (gloo, CPU)."""
         cases = [[3, 3, 3, 2], [6, 5, 5, 5], [1, 1, 0, 0], [2, 2, 2, 2]]
         mp.spawn(_gather_worker, args=(4, str(tmp_path / "pg"), cases), nprocs=4, join=True)
+
+    def test_gather_within_groups(self, tmp_path):
+        mp.spawn(_group_gather_worker, args=(4, str(tmp_path / "pg")), nprocs=4, join=True)
 
     def test_count_mismatch_raises(self):
         with pytest.raises(RuntimeError, match="holds 2 members but the split assigns it 3"):
@@ -125,7 +149,7 @@ class TestInferenceModes:
         gen = Generator(
             net_reg=net_reg, net_res=MagicMock(), batch_size=4, ensemble_size=3,
             hr_mean_conditioning=hr_mean_conditioning, n_out_channels=4, inference_mode=mode,
-            dist=SimpleNamespace(rank=0, world_size=1),
+            dist=RankGroup(),
         )
         gen.sampler = MagicMock()
         out, reg, history = gen.generate(torch.zeros(1, 3, 8, 8), skip_timing=True)
@@ -159,5 +183,5 @@ class TestInferenceModes:
             Generator(
                 net_reg=None, net_res=MagicMock(), batch_size=4, ensemble_size=3,
                 hr_mean_conditioning=True, n_out_channels=4, inference_mode="diffusion",
-                dist=SimpleNamespace(rank=0, world_size=1),
+                dist=RankGroup(),
             )
